@@ -1,0 +1,112 @@
+# OnePlus Pad Pro (OPD2404) Windows on ARM 驱动补丁
+
+一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集，包含两部分：
+
+1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0009`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
+2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
+
+> 状态：Alpha / 研究性补丁。已在 OnePlus Pad Pro (OPD2404) 实机验证 Windows 11 ARM64 启动到真实 Adreno 750 GPU 桌面并跑通 GravityMark 基准；其他设备复用前需自行验证。
+
+---
+
+## 验证结果（2026-12-30 实测）
+
+| 项目 | 结果 |
+|---|---|
+| 系统 | Windows 11 专业中文版 10.0.26300 build 26300（ARM64） |
+| 平台 | caihong UEFI（RAM 启动镜像，`fastboot boot`）+ `tb710gpu` KMD（补丁 0001–0009） |
+| GPU | Qualcomm Adreno 750：`CM_PROB_NONE` / `D3D Status: Enabled` / Feature Levels `12_1`–`1_0_CORE` / WDDM 2.7 |
+| 内存 | 可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB，原高段 12.6 GB 恢复可用） |
+| 桌面 | DWM / Explorer / LogonUI 均由 Adreno 750 渲染并扫描输出（3000×2120 原生） |
+| 基准 | **GravityMark 1.90（ARM64 原生官方包）Direct3D11：Score 3,150 / FPS 18.8 / 167.1 s**（1600×900，Temporal AA，200,000 asteroids，Qualcomm Adreno 750） |
+| GPU 负载证据 | 跑分期间 KMD devfreq `busy=85–97%`，频率升至最高档 **903 MHz**（opp=11），Tgpu 82–84 °C，活跃 BO 约 2 GB |
+
+### 关于 GravityMark 3,150 分的水平
+
+- GravityMark 的 Score ≈ 平均 FPS × 167.1，**不随分辨率自动归一化**，因此不同分辨率的分数不能直接对比。
+- 公开排行榜上同 GPU（Adreno 750）Android 原生 Vulkan 报告：1920×1080 ≈ 20.8 FPS / 3,470 分（Galaxy S24 Ultra）；2560×1440 ≈ 18.7 FPS / 3,119–3,127 分（Galaxy S24 / Xiaomi 14）。
+- 本次是在 Windows 上经 **Direct3D11 → DXVK → Turnip Vulkan → 自研 `tb710gpu` KMD** 多层转译栈跑出 1600×900 @ 18.8 FPS。按像素吞吐折算，约为 Adreno 750 原生 Android Vulkan 驱动的 **六成左右**；作为首版可工作的 **D3D11 转译栈 + 全新 KMD**，这属于合理且有继续优化空间的水平（优化方向：Vulkan 原生路径、KMD/UMD 性能调优）。
+
+### 已知问题 / 限制
+
+- 需与 UEFI 内存修复一起使用；仅安装 GPU 驱动补丁而使用未修复 UEFI 时，启动约 15 秒会 `0x124 (P1=0x11)`（Arm SEA，见下文）蓝屏。
+- 上述 UEFI 内存修复**只恢复内存容量，不保证内存/GPU 频率与带宽正常**（频率属于后续工作）。
+- 测试用的 GravityMark **D3D11 窗口表面在屏幕上呈现为黑色**（离屏截图、计分、日志均正常；属于 DXVK swapchain present 的显示问题，不影响分数）。
+- 同版本 GravityMark 的 **Vulkan 路径**可用 Turnip 初始化并显示窗口、完成场景创建，但在创建场景阶段出现 `VK_ERROR_DEVICE_LOST`，未出分（当前用 D3D11 路径出分）。
+- 驱动为**本地测试签名**（自签证书）；正式分发/日常使用请使用自签名安装流程或自行处理签名。
+- 仅在本机 OPD2404 + 当前版本 caihong UEFI + 对应 UMD 组合上验证。
+
+---
+
+## 仓库内容
+
+```
+patches/gpu/     tb710gpu 驱动补丁 0001–0009（git am 可用）
+patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
+docs/FINDINGS.md 根因分析、修复说明与验证记录
+```
+
+### patches/gpu（tb710gpu）
+
+| 编号 | 内容 | 类别 |
+|---|---|---|
+| 0001 | OPD2404 面板几何适配 3000×2120 | 设备显示常量 |
+| 0002 | OPD2404 7 档 DFPS 表 + 2-packet DCS select | 设备显示 |
+| 0003 | OPD2404 原厂 panel init 序列与 DSC PPS | 设备显示 |
+| 0004 | 背光切换为双 KTZ8866（匹配 OPD2404 硬件） | 设备显示 |
+| 0005 | 删除 `UPDATE_PAGE_TABLE` 中伪造 MDL 映射（修复 `0x1A(0x1233)`） | **通用修复** |
+| 0006 | `GEM_NEW` 拒绝 `TOPAZGPU_GEM_F_VIDMM_SHELL` 标记，避免 UMD 走虚假 shell BO 路径 | **通用修复** |
+| 0007 | 扩大 GPU crash dump 缓冲区与 IB1 窗口，便于故障分析 | 诊断增强 |
+| 0008 | Aperture 映射由 `MmWriteCombined` 改为 `MmCached`（修复 `0x1A(0x1233)` 缓存冲突） | **通用修复** |
+| 0009 | QSEED 预热池 24 → 4 槽位，释放约 124 MB 低段物理内存 | **通用优化** |
+
+### patches/uefi（caihong-UEFI）
+
+| 编号 | 内容 | 类别 |
+|---|---|---|
+| 0001 | `MemoryMapLib.c`：将 `OS_HighMem_Lo/Mid/Hi` 由 `Reserv` 改回 `Conv`（基于已修好的 IORT/SMMU） | **通用（同 UEFI 平台需按板验证）** |
+
+---
+
+## 应用补丁
+
+### GPU 驱动（tb710gpu）
+
+```bash
+git clone https://github.com/deinthoedoka/TB710FU-WOA.git tb710fu-woa
+cd tb710fu-woa
+git checkout -b my-gpu main
+git am /path/to/patches/gpu/*.patch
+```
+
+### UEFI（caihong-UEFI）
+
+```bash
+git clone https://github.com/ABC9118/caihong-UEFI.git caihong-uefi
+cd caihong-uefi
+git am /path/to/patches/uefi/*.patch
+```
+
+> 注意：本仓库只提供源码补丁，**不包含**任何固件镜像、签名证书、微软/高通专有二进制。
+> 参考实现还使用了 SharkyWoA 生态的 UMD（`adreno740_d3d11umd.dll`，含 DXVK）与 Mesa Turnip（`vulkan_freedreno.dll`）——这些不属于本仓库，请遵循各自的上游许可与来源获取。
+
+---
+
+## 可复用性 / 移植说明
+
+- **设备专用部分（0001–0004）**：面板几何、刷新率表、init/DSC 与背光芯片配置是 OPD2404 专属常量；移植到其他平板/手机需替换为对应设备的原厂显示参数。
+- **通用 GPU 修复（0005–0009）**：针对 `tb710gpu` KMD 的内存管理与调度/资源路径问题，理论上适用于同源代码派生（其他使用 `tb710gpu` 的 Snapdragon 8 Gen 3 WoA 设备），建议按补丁逐个评审。
+- **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。**内存频率/带宽未验证**。
+
+---
+
+## 致谢与来源
+
+- [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) — `tb710gpu` 驱动及 WoA 平台参考
+- [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) — caihong UEFI（含 IORT 修复）
+- SharkyWoA 生态 / Mesa Turnip / DXVK — UMD 与 Vulkan 驱动栈
+- Tellusim GravityMark 1.90 — 原生 ARM64 基准
+
+## 许可与免责声明
+
+本仓库仅包含补丁文本与文档，按“现状”提供，不附带任何明示或暗示担保；使用风险自负。补丁所基于的上游代码版权归其各自作者所有，并遵循其各自许可证。若您是相关代码作者并希望调整署名/内容，请提出 issue。
