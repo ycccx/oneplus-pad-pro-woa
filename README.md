@@ -1,11 +1,12 @@
 # OnePlus Pad Pro (OPD2404) Windows on ARM 驱动补丁
 
-一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集，包含两部分：
+一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集与板级工具，包含三部分：
 
 1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0010`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
+3. **WCN7850 Wi‑Fi bring-up**（`tools/wcn7850_pcie_loader/` + `docs/WIFI-WCN7850.md`：自研 UEFI loader 完成 PCIe0 上电 + ACPI MCFG/SSDT 安装 + 链入 Windows；Windows 侧配合 `tb710wcn` 中断桥与补丁版 `qcwlanhmt8380` 驱动跑通 Wi‑Fi）
 
-> 状态：Alpha / 研究性补丁。已在 OnePlus Pad Pro (OPD2404) 实机验证 Windows 11 ARM64 启动到真实 Adreno 750 GPU 桌面并跑通 GravityMark 基准；其他设备复用前需自行验证。
+> 状态：Alpha / 研究性补丁。已在 OnePlus Pad Pro (OPD2404) 实机验证 Windows 11 ARM64 启动到真实 Adreno 750 GPU 桌面、跑通 GravityMark 基准，以及 WCN7850 Wi‑Fi 连接上网；其他设备复用前需自行验证。
 
 ---
 
@@ -44,9 +45,11 @@
 | OpenGL (WGL) | `adreno740_ogl.dll` ICD 可用，glClear/SwapBuffers 250 帧无错并上屏（绿窗口） |
 | D3D12（离屏） | 设备/队列/命令表/fence/clear/读回全部成功（蓝像素正确） |
 | 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全；切换 60/90/120/144/30 Hz 均立即生效且读回一致，无需重启 |
+| Wi‑Fi（WCN7850，2026-12-31） | 自研 UEFI `PcieWifiLoader.efi` 点亮 PCIe0（`ltssm=0x111 linkup=1`）→ Windows 枚举出 `ACPI\PNP0A08`、`17CB:0113`(RC)、`17CB:1107`(WCN7850) → `tb710wcn` 中断桥 OK（GICv3‑MBI SPI 800..815，中断计数持续增长）→ `qcwlanhmt8380`（补丁版）驱动 RUNNING、出现 `WLAN` 网卡 → 自动关联 WPA2‑PSK AP、DHCP 取址、ping 网关/外网 0% 丢失；Edge（`--no-sandbox --disable-gpu`）可正常打开网页 |
 
 上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
 - 驱动为**本地测试签名**（自签证书）；正式分发/日常使用请使用自签名安装流程或自行处理签名。
+- Wi‑Fi 相关：`tb710wcn` 与 `qcwlanhmt8380` 驱动为第三方/高通专有文件（不在本仓库），需从上游获取并按 `tools/wcn7850_pcie_loader/README.md` 打补丁/测试签名安装；本机 loader 跳过了 AOP QMP 的 `wlan_pdc`（不影响链路与驱动，仅未设 AOP 休眠角）；本机 Win11 24H2 上 `netsh wlan show networks`/`WlanScan` 被位置权限门控拒绝（不影响 `add profile`/自动关联/上网）；Edge 默认启动网页白屏，需加 `--no-sandbox --disable-gpu`（Edge 沙箱/环境问题，与 Wi‑Fi/网络无关）。
 - 仅在本机 OPD2404 + 当前版本 caihong UEFI + 对应 UMD 组合上验证。
 
 ---
@@ -57,6 +60,9 @@
 patches/gpu/     tb710gpu 驱动补丁 0001–0010（git am 可用）
 patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
+docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
+tools/gpu_probes/      GPU 能力自测程序（Vulkan/D3D11/OpenGL/D3D12/刷新率）
+tools/wcn7850_pcie_loader/  PCIe0 上电 loader（UEFI 应用）+ WCN7850 SSDT 源码 + Windows 安装/验证脚本
 ```
 
 ### patches/gpu（tb710gpu）
@@ -79,6 +85,13 @@ docs/FINDINGS.md 根因分析、修复说明与验证记录
 | 编号 | 内容 | 类别 |
 |---|---|---|
 | 0001 | `MemoryMapLib.c`：将 `OS_HighMem_Lo/Mid/Hi` 由 `Reserv` 改回 `Conv`（基于已修好的 IORT/SMMU） | **通用（同 UEFI 平台需按板验证）** |
+
+### tools/wcn7850_pcie_loader（WCN7850 Wi‑Fi）
+
+- `pcie_wifi_loader.c` / `pcie_tables.h` / `efi_min.h`：自研 UEFI 应用（零 CRT、无 EDK2 库依赖），完成 SM8650 PCIe0 KEEP 上电（TLMM pin tile `0x0F100000`、RPMh 轨、SM/PHY 序列、PERST、DBI）、SMMU SID `0x1401` bypass、EP MSI 预置 `0x17110040`，经 `EFI_ACPI_TABLE_PROTOCOL` 安装自建 MCFG + SSDT，然后链式启动 `bootmgfw_win.efi`；
+- `wcn_ssdt.asl`：`\_SB.PCI0` / `\_SB.RES0` / `\_SB.WIRQ`（`ACPI\TBI0001`，SPI 800..815）SSDT 源码（`iasl` 编译为 `WCN7850.aml` 放 ESP）；
+- `windows/install_and_verify.ps1`：Windows 侧签名/安装 `tb710wcn` + 补丁版 `qcwlanhmt8380` 与验证（脱敏通用版）；
+- 细节、踩坑（TLMM pin tile 硬锁 / BDS 短路径 / QMP `wlan_pdc` 跳过）与实测日志见 [`docs/WIFI-WCN7850.md`](docs/WIFI-WCN7850.md)。
 
 ---
 
@@ -111,6 +124,7 @@ git am /path/to/patches/uefi/*.patch
 - **设备专用部分（0001–0004）**：面板几何、刷新率表、init/DSC 与背光芯片配置是 OPD2404 专属常量；移植到其他平板/手机需替换为对应设备的原厂显示参数。
 - **通用 GPU 修复（0005–0010）**：针对 `tb710gpu` KMD 的内存管理与调度/资源/逃逸路径问题（0010 对任何使用 Turnip WSI 的 SM8650/SM8550 平板都是必要项，只要其 KMD 同样未实现这些逃逸），理论上适用于同源代码派生（其他使用 `tb710gpu` 的 Snapdragon 8 Gen 3 WoA 设备），建议按补丁逐个评审。
 - **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。**内存频率/带宽未验证**。
+- **WCN7850 Wi‑Fi（`tools/wcn7850_pcie_loader/`）**：loader 是 OPD2404 专属参数（TLMM pin tile `0x0F100000`、GPIO 94/95/96/16/17、电源轨在各机 cmd‑db 名、PHY/SM 表、SMMU SID/门铃地址）——移植到其他 SM8650 平板需换成该机 DT 参数，并**先核对 TLMM pin tile 基址**（写错会 SoC 硬锁 → `900E`）；`tb710wcn`/`qcwlanhmt8380` 是上游第三方驱动，按各自许可获取与签名。
 
 ---
 
@@ -118,6 +132,7 @@ git am /path/to/patches/uefi/*.patch
 
 - [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) — `tb710gpu` 驱动及 WoA 平台参考
 - [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) — caihong UEFI（含 IORT 修复）
+- [WOA-Project/Qualcomm-Reference-Drivers](https://github.com/WOA-Project/Qualcomm-Reference-Drivers) — `qcwlanhmt8380` WLAN 驱动包来源（经 TB710FU-WOA 的 `patch_qcwlan.py` 打补丁）
 - SharkyWoA 生态 / Mesa Turnip / DXVK — UMD 与 Vulkan 驱动栈
 - Tellusim GravityMark 1.90 — 原生 ARM64 基准
 
