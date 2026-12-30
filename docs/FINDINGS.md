@@ -28,7 +28,7 @@
 
 - 环境：Windows 11 build 26300 ARM64，UEFI 内存修复 RAM 启动镜像，KMD 补丁 0001–0009，原生 ARM64 GravityMark 1.90（官方 MSI 解包）。
 - 系统缺 `VCRUNTIME140.dll` 的问题已通过在 `GravityMark/bin` 放置 ARM64 VC++ 运行库 DLL 解决（应用本地部署）。
-- Vulkan ICD（Turnip）通过 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` 注册 `freedreno_icd.aarch64.json` 后，Vulkan 可初始化到 `GravityMark 1.90 Vulkan is Ready in 14.7 s`，但创建场景时出现 `VK_ERROR_DEVICE_LOST`，未出分。
+- Vulkan ICD（Turnip）通过 `HKLM\SOFTWARE\Khronos\Vulkan\Drivers` 注册 `freedreno_icd.aarch64.json` 后可加载；在补丁 0001–0009 时只能初始化，运行约数帧后报 `VK_ERROR_DEVICE_LOST`。**加 0010 后已完整跑通**（见 §3.1）。
 - **Direct3D11 路径完整跑分成功**（DXVK → Turnip Adreno 750 → tb710gpu KMD）：
   - `GravityMark 1.90 Direct3D11 200,000`，`Resolution 1600x900`，`Antialiasing: Temporal`
   - **Score 3,150 / FPS 18.8 / Time 167.1 s**
@@ -36,13 +36,39 @@
   - KMD devfreq：跑分期间 `busy 85–97%` → `opp=11 (903MHz)`，Tgpu 82–84 °C，`BO-SUM[2GB]` 活跃约 2 GB。
 - 参考（GravityMark 公开报告，Adreno 750 Android 原生 Vulkan）：1920×1080 ≈ 3,470 分 / 20.8 FPS；2560×1440 ≈ 3,119–3,127 分 / 18.7 FPS。GravityMark 分数≈FPS×167.1、不做分辨率归一化；按像素吞吐估算本转译栈约为原生六成。
 
+## 3.1 补丁 0010：Vulkan `device lost` 根因与验证（2026-12-31）
+
+### 根因
+
+UMD（Turnip WDDM / `fd_wddm.c`）在 WSI 获取可呈现图像前，会调用 `fd_wddm_wait_scanout_idle_v2()`：
+
+1. 先向 KMD 发 `TOPAZGPU_NR_WAIT_SCANOUT_IDLE_V2`（逃逸号 `0x1007`）；若 KMD 返回 `-38`（`ENOSYS`）则回退 V1 `TOPAZGPU_NR_WAIT_SCANOUT_IDLE`（`0x1005`）。
+2. 原 `tb710gpu` KMD 在 `MsmValidateEscape()` 中对这两个逃逸号走 `default: return -38`，两个都返回 `-38`。
+3. UMD 的 V1 回退分支把 `ret` 设为 V1 逃逸返回值（`-38`，非 0），于是 `if (!ret)` 不成立，`out_result` 保留函数开头预设的 `TOPAZGPU_SCANOUT_DEVICE_LOST (4)`，函数同时返回非零错误码 → Turnip WSI acquire 直接返回 `VK_ERROR_DEVICE_LOST`。
+
+现象高度吻合：UMD 总是从第 4 次 acquire（前 N 帧使用从未上屏过的 swapchain 图像，不需要等 scanout）开始报 device lost；最小 Vulkan 探针（4 张 swapchain 图像、FIFO 模式）在 0009 KMD 下精确表现为前 4 帧成功、第 4 次 acquire 返回 `VK_ERROR_DEVICE_LOST (-4)`。
+
+### 修复
+
+补丁 0010 在 KMD 中实现上述两个逃逸与 `SCANOUT_HINT`（`0x1004`），并更新 `MsmValidateEscape` 尺寸表。本 KMD 扫描输出始终读取 DWM 合成后的主画面，不会直接把应用的 WSI BO 上屏，因此应用 swapchain 图像始终处于「不再被扫描输出」状态，直接返回成功并置 `result = TOPAZGPU_SCANOUT_RETIRED (0)` 在语义上是准确的（无需要阻塞等待）。
+
+### 验证（KMD 0001–0010，2026-12-31）
+
+- 最小 Vulkan present 探针：连续 **2,417 帧全部成功、0 错误**（20 秒，FIFO 模式）。
+- **GravityMark 1.90 原生 Vulkan 完整跑分成功**：
+  - `GravityMark 1.90 Vulkan is Ready in 13.3 s` → `Benchmark Finished`（stderr 0 字节、无 device lost）
+  - `API: Vulkan` / `Resolution: 1600x900` / `Antialiasing: Temporal` / `Asteroids: 200,000`
+  - **Score 3,929 / FPS 23.5 / Time 167.1 s**（结果图 `gm_image_vk.png` 与 3,151 行帧时间齐全）
+  - 桌面截屏确认 GravityMark Vulkan 窗口内地球与小行星画面实时正常显示（不再黑屏）。
+  - 比 D3D11 路径（3,150 / 18.8 FPS）高约 25%，且分辨率比公开榜参考更高或接近：3,929 分已接近同 GPU Android 原生 Vulkan 在 1080p 的公开成绩（3,470）并超过 1440p 成绩（3,119–3,127）。
+
 ## 4. 已知显示/兼容性问题
 
-- GravityMark D3D11 的窗口表面在当前栈上呈现为黑色（窗口标题、进程响应、离屏截图 `gm_image_d3d11.png` 与分数均正常），属于 DXVK swapchain present 的显示呈现问题，不影响渲染正确性与计分。
-- Vulkan 路径 `device lost`（10.5 秒起，创建场景阶段）待查；当前用 D3D11 路径验证。
+- **已解决（0010）**：Vulkan 路径 `VK_ERROR_DEVICE_LOST`，以及 Vulkan 应用窗口黑屏。
+- **仍存在**：GravityMark 的 **D3D11** 窗口表面在屏幕上呈现为黑色（窗口标题、进程响应、离屏截图与分数均正常）。对照实验显示 D3D11 窗口呈现本身正常：自研最小 D3D11 程序在 flip（FLIP_DISCARD）/ blt / 无边框 / `R10G10B10A2` / `FLIP_SEQUENTIAL` / `SCALING_NONE` 等配置下均能正常上屏出图（含回读像素验证）。故定位为 GravityMark（Tellusim）D3D11 路径或其 DXVK swapchain 使用方式的特定问题，尚待排查。`ALLOW_TEARING` 与 `PREMULTIPLIED` alpha 的 `CreateSwapChainForHwnd` 在当前栈返回 `0x887A0001`（`DXGI_ERROR_INVALID_CALL`）。
 
 ## 5. 复用注意
 
 - 0001–0004 是 OPD2404 显示常量，其他设备需更换为其原厂显示参数。
-- 0005–0009 与 UEFI 内存补丁为通用性修复，可在同 SoC/同 UEFI 平台复用，但需实机验证。
+- 0005–0010 与 UEFI 内存补丁为通用性修复（0010 对使用同一 `tb710gpu` 系 KMD + Turnip UMD 的设备普遍适用），可在同 SoC/同 UEFI 平台复用，但需实机验证。
 - 高段内存开放依赖修好的 IORT/SMMU；在旧 IORT/UFS 直址 DM 配置上直接开放高段内存可能引发存储 `Check Condition` 或蓝屏。
