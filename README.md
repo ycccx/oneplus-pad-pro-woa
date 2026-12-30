@@ -33,7 +33,19 @@
 - 需与 UEFI 内存修复一起使用；仅安装 GPU 驱动补丁而使用未修复 UEFI 时，启动约 15 秒会 `0x124 (P1=0x11)`（Arm SEA，见下文）蓝屏。
 - 上述 UEFI 内存修复**只恢复内存容量，不保证内存/GPU 频率与带宽正常**（频率属于后续工作）。
 - Vulkan 原生路径在补丁 **0010** 后已完整跑通并在窗口内正常显示；3,929 分高于 D3D11 路径的 3,150 分（原生 Vulkan 少了 DXVK 转译层开销），接近公开榜 Android 原生 Vulkan 在更高分辨率下的水平。
-- 残余已知问题：GravityMark **D3D11** 窗口表面在屏幕上仍为黑色（离屏截图与计分正常；用自研最小 D3D11 程序测试 flip / blt / borderless / R10G10B10A2 / FLIP_SEQUENTIAL / SCALING_NONE 窗口均能正常出图，故为 GravityMark/DXVK 特定呈现路径问题）。
+- 残余已知问题：GravityMark **D3D11** 窗口表面在屏幕上仍为黑色（离屏截图与计分正常）。自研最小 D3D11 测试表明窗口呈现本身正常，定位为 GravityMark/Tellusim D3D11 特定呈现路径问题。
+
+### 其他已实测确认的 GPU 能力（KMD 0010，2026-12-31）
+
+| 能力 | 实测结果 |
+|---|---|
+| D3D11 绘制与上屏 | flip/blt/borderless/R10G10B10A2/FLIP_SEQUENTIAL/SCALING_NONE 均正常；顶点缓冲 `Draw()` 四边形在离屏 RT 和窗口内都正确出图（橙色上屏） |
+| Vulkan 上屏 | 极简 Vulkan swapchain 连续 2,417 帧全成功；GravityMark Vulkan 窗口实时显示 |
+| OpenGL (WGL) | `adreno740_ogl.dll` ICD 可用，glClear/SwapBuffers 250 帧无错并上屏（绿窗口） |
+| D3D12（离屏） | 设备/队列/命令表/fence/clear/读回全部成功（蓝像素正确） |
+| 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全；切换 60/90/120/144/30 Hz 均立即生效且读回一致，无需重启 |
+
+上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
 - 驱动为**本地测试签名**（自签证书）；正式分发/日常使用请使用自签名安装流程或自行处理签名。
 - 仅在本机 OPD2404 + 当前版本 caihong UEFI + 对应 UMD 组合上验证。
 

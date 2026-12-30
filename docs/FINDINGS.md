@@ -62,10 +62,26 @@ UMD（Turnip WDDM / `fd_wddm.c`）在 WSI 获取可呈现图像前，会调用 `
   - 桌面截屏确认 GravityMark Vulkan 窗口内地球与小行星画面实时正常显示（不再黑屏）。
   - 比 D3D11 路径（3,150 / 18.8 FPS）高约 25%，且分辨率比公开榜参考更高或接近：3,929 分已接近同 GPU Android 原生 Vulkan 在 1080p 的公开成绩（3,470）并超过 1440p 成绩（3,119–3,127）。
 
+
+## 3.2 OPD2404 通用 GPU 能力矩阵验证（2026-12-31，KMD 0010）
+
+这些测试用自研最小程序逐项验证（源码在 `tools/gpu_probes/`，编译要点见其 README），结论是把「驱动/UMD 栈本身是否可用」与「单个软件（如 GravityMark）的特定用法」区分开。**注意**：D3D11 / D3D12 / OpenGL / 刷新率多为 KMD+UMD 原本具备的能力，本节记录的是它们在本机首次实测确认的结果与边界；代码级新增修复为 0010。
+
+| 子系统 | 测试内容 | 结果 |
+|---|---|---|
+| D3D11 窗口呈现（清屏） | FLIP_DISCARD（flip）、BLT 交换效果、无边框窗口、`R10G10B10A2` 格式、`FLIP_SEQUENTIAL`、`DXGI_SCALING_NONE` 缩放模式 | **全部正常上屏**（桌面截屏肉眼可见颜色 + backbuffer 回读像素一致；各例 20–30 秒几百帧 Present 0 失败）。`ALLOW_TEARING` 与 `PREMULTIPLIED` alpha 的 `CreateSwapChainForHwnd` 返回 `0x887A0001`（不支持/参数不合法） |
+| D3D11 绘制（`Draw`） | 标准顶点缓冲 + `POSITION` 画橙色全屏四边形 | **离屏 RT 与 swapchain backbuffer 回读均为橙色（BGRA `0,128,255,255`），窗口在物理屏幕上完整显示橙色**。先前无顶点缓冲纯 `SV_VertexID` 三角形不出像素（该 UMD 对该写法不兼容/未实现），不是驱动绘制失败 |
+| Vulkan | 极简 Vulkan WSI（`VkSwapchainKHR` FIFO，`vkCmdClearColorImage`） | 0010 前：4 张图循环下第 4 次 acquire 报 `VK_ERROR_DEVICE_LOST`；**0010 后：20 秒 2,417 帧全部成功**，GravityMark Vulkan 完整跑分出 3,929 分且窗口有画面 |
+| OpenGL（WGL） | 系统 `opengl32.dll` → 驱动注册的 `adreno740_ogl.dll` ICD，`wglCreateContext` + `glClear` + `SwapBuffers` | **250 帧 SwapBuffers 全部成功，窗口在屏幕上全绿显示**（说明 OpenGL 驱动栈在本机已可上屏；具体 OpenGL 版本/扩展未逐一核对） |
+| D3D12 | `D3D12CreateDevice`、CommandQueue/Allocator/CommandList、CommittedResource 清蓝 + fence 同步 + 读回 | **全部 HRESULT 成功**，fence 1 次信号完成、无超时，读回 `BGRA = 0,0,255,255`（蓝）。注：只验证了离屏渲染/提交路径，未单独做 D3D12 窗口交换链测试 |
+| 刷新率切换 | 枚举 3000×2120 模式：存在 **30 / 48 / 50 / 60 / 90 / 120 / 144 Hz** 七档（对应补丁 0002 的 7 档 DFPS 表）；用 `ChangeDisplaySettingsExW` 依次切 60 → 90 → 120 → 144 → 30 Hz，再恢复 120 Hz | **每次 `ChangeDisplaySettingsExW` 返回 0，且立即读回当前模式频率与目标一致**，最终恢复 120 Hz；全程无黑屏卡死、无需重启（验证了 DFPS 动态切频在本机可用） |
+| 面板背光 | KMD 实现了 `DxgkDdiSetBrightness`（日志中可见 `SetBrightness pct=N -> ktz...` 向双 KTZ8866 写入）；亮度滑块因机器无触摸/键鼠无法直接拖动 UI | 亮度设置接口在 KMD 层存在并被调用；**API/系统滑块调用的端到端实测值待补采**（脚本首轮因调用方式问题未拿到结果，数据存于 sda19 待拉取） |
+| GravityMark D3D11 窗口 | 上述 D3D11 能力均正常，但 GravityMark 的 D3D11 窗口在屏幕上仍为全黑（离屏 `gm_image_d3d11.png` 与分数正常） | **判定为 GravityMark（Tellusim）D3D11 特定呈现路径问题**，非 KMD 通用 present 故障；Vulkan 模式窗口已正常 |
+
 ## 4. 已知显示/兼容性问题
 
 - **已解决（0010）**：Vulkan 路径 `VK_ERROR_DEVICE_LOST`，以及 Vulkan 应用窗口黑屏。
-- **仍存在**：GravityMark 的 **D3D11** 窗口表面在屏幕上呈现为黑色（窗口标题、进程响应、离屏截图与分数均正常）。对照实验显示 D3D11 窗口呈现本身正常：自研最小 D3D11 程序在 flip（FLIP_DISCARD）/ blt / 无边框 / `R10G10B10A2` / `FLIP_SEQUENTIAL` / `SCALING_NONE` 等配置下均能正常上屏出图（含回读像素验证）。故定位为 GravityMark（Tellusim）D3D11 路径或其 DXVK swapchain 使用方式的特定问题，尚待排查。`ALLOW_TEARING` 与 `PREMULTIPLIED` alpha 的 `CreateSwapChainForHwnd` 在当前栈返回 `0x887A0001`（`DXGI_ERROR_INVALID_CALL`）。
+- **仍存在**：GravityMark 的 **D3D11** 窗口表面全黑（详见 §3.2 对照实验），定位为其 Tellusim/DXVK 特定呈现路径问题，非驱动通用 present 故障。
 
 ## 5. 复用注意
 
