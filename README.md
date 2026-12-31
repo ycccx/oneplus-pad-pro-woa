@@ -2,7 +2,7 @@
 
 一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集与板级工具，包含三部分：
 
-1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0010`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
+1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0011`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
 3. **WCN7850 Wi‑Fi bring-up**（`tools/wcn7850_pcie_loader/` + `docs/WIFI-WCN7850.md`：自研 UEFI loader 完成 PCIe0 上电 + ACPI MCFG/SSDT 安装 + 链入 Windows；Windows 侧配合 `tb710wcn` 中断桥与补丁版 `qcwlanhmt8380` 驱动跑通 Wi‑Fi）
 
@@ -15,7 +15,7 @@
 | 项目 | 结果 |
 |---|---|
 | 系统 | Windows 11 专业中文版 10.0.26300 build 26300（ARM64） |
-| 平台 | caihong UEFI（RAM 启动镜像，`fastboot boot`）+ `tb710gpu` KMD（补丁 0001–0010） |
+| 平台 | caihong UEFI（RAM 启动镜像，`fastboot boot`）+ `tb710gpu` KMD（补丁 0001–0011） |
 | GPU | Qualcomm Adreno 750：`CM_PROB_NONE` / `D3D Status: Enabled` / Feature Levels `12_1`–`1_0_CORE` / WDDM 2.7 |
 | 内存 | 可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB，原高段 12.6 GB 恢复可用） |
 | 桌面 | DWM / Explorer / LogonUI 均由 Adreno 750 渲染并扫描输出（3000×2120 原生） |
@@ -44,7 +44,7 @@
 | Vulkan 上屏 | 极简 Vulkan swapchain 连续 2,417 帧全成功；GravityMark Vulkan 窗口实时显示 |
 | OpenGL (WGL) | `adreno740_ogl.dll` ICD 可用，glClear/SwapBuffers 250 帧无错并上屏（绿窗口） |
 | D3D12（离屏） | 设备/队列/命令表/fence/clear/读回全部成功（蓝像素正确） |
-| 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全；`ChangeDisplaySettingsEx` 切 60/90/120/144/30 Hz 均返回成功且读回一致。**但 2026-12-31 实测修正：在 Windows 设置里切到 144 Hz 会黑屏（仅背光），KMD 日志显示切 120→144 后无画面、自动回切 120 时又因 DSI 状态异常（`st=0x2000`）失败而卡在 144 时序——144 Hz 画面未通过，且回退路径有 bug；120 Hz 及以下正常。待修** |
+| 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全。**控件层已修复（补丁 0011）**：① 原 KMD 把 UEFI 留下的 60 Hz 时序误报为 120，首次提交 120 时没有真正切频（`DispStart` 重置 `g_HwPanelHz`）；② 144 Hz（htotal 738→615）漏改 `DSI_ACTIVE_H`/DPU `DISP_HCTL`/`DISP_DATA_HCTL`；③ `PROG_FETCH_START` 按 vtotal 相对公式错算（144 仍停在 `2331*738+1`→越界，90/30 算成 760/7043 行），导致 DPU 停帧、DSI 视频引擎停摆（`STATUS0 0x2008→0x2000`）和 90 Hz 花屏/黑屏；④ DCS 与双缓冲时序未同帧调度。修复后自动扫频日志（KMD 0016）**7 档双向切换全部成功**：每次 `HW DFPS switch` 后 `st=0x2008/0x2008`、`tot/actH/vper/fetch` 回读正确、无 abort；**120/60/30 此前已肉眼确认正常，144/90/50/48 的新修复尚待肉眼复核画面**（自动测试只能证明控制器/DSI 层不再异常） |
 | Wi‑Fi（WCN7850，2026-12-31） | 自研 UEFI `PcieWifiLoader.efi` 点亮 PCIe0（`ltssm=0x111 linkup=1`）→ Windows 枚举出 `ACPI\PNP0A08`、`17CB:0113`(RC)、`17CB:1107`(WCN7850) → `tb710wcn` 中断桥 OK（GICv3‑MBI SPI 800..815，中断计数持续增长）→ `qcwlanhmt8380`（补丁版）驱动 RUNNING、出现 `WLAN` 网卡 → 自动关联 WPA2‑PSK AP、DHCP 取址、ping 网关/外网 0% 丢失；Edge（`--no-sandbox --disable-gpu`）可正常打开网页 |
 
 上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
@@ -57,7 +57,7 @@
 ## 仓库内容
 
 ```
-patches/gpu/     tb710gpu 驱动补丁 0001–0010（git am 可用）
+patches/gpu/     tb710gpu 驱动补丁 0001–0011（git am 可用）
 patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
@@ -79,6 +79,7 @@ tools/wcn7850_pcie_loader/  PCIe0 上电 loader（UEFI 应用）+ WCN7850 SSDT �
 | 0008 | Aperture 映射由 `MmWriteCombined` 改为 `MmCached`（修复 `0x1A(0x1233)` 缓存冲突） | **通用修复** |
 | 0009 | QSEED 预热池 24 → 4 槽位，释放约 124 MB 低段物理内存 | **通用优化** |
 | 0010 | 实现 `WAIT_SCANOUT_IDLE`（`0x1005`）/ `WAIT_SCANOUT_IDLE_V2`（`0x1007`）与 `SCANOUT_HINT`（`0x1004`）逃逸，修复 Vulkan WSI acquire 返回 `VK_ERROR_DEVICE_LOST` | **通用修复** |
+| 0011 | 修复 DFPS 刷新率切换：识别 UEFI 实际 60 Hz 开机时序、144 Hz 的 DSI/DPU 水平时序与 `PROG_FETCH_START`（固定 VFP 首行 2331）、同帧 DCS + 时序双缓冲、DCS 前状态检查（7 档 120/144/90/60/50/48/30 双向切换） | **设备显示/通用修复** |
 
 ### patches/uefi（caihong-UEFI）
 
