@@ -44,7 +44,7 @@
 | Vulkan 上屏 | 极简 Vulkan swapchain 连续 2,417 帧全成功；GravityMark Vulkan 窗口实时显示 |
 | OpenGL (WGL) | `adreno740_ogl.dll` ICD 可用，glClear/SwapBuffers 250 帧无错并上屏（绿窗口） |
 | D3D12（离屏） | 设备/队列/命令表/fence/clear/读回全部成功（蓝像素正确） |
-| 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全；切换 60/90/120/144/30 Hz 均立即生效且读回一致，无需重启 |
+| 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全；`ChangeDisplaySettingsEx` 切 60/90/120/144/30 Hz 均返回成功且读回一致。**但 2026-12-31 实测修正：在 Windows 设置里切到 144 Hz 会黑屏（仅背光），KMD 日志显示切 120→144 后无画面、自动回切 120 时又因 DSI 状态异常（`st=0x2000`）失败而卡在 144 时序——144 Hz 画面未通过，且回退路径有 bug；120 Hz 及以下正常。待修** |
 | Wi‑Fi（WCN7850，2026-12-31） | 自研 UEFI `PcieWifiLoader.efi` 点亮 PCIe0（`ltssm=0x111 linkup=1`）→ Windows 枚举出 `ACPI\PNP0A08`、`17CB:0113`(RC)、`17CB:1107`(WCN7850) → `tb710wcn` 中断桥 OK（GICv3‑MBI SPI 800..815，中断计数持续增长）→ `qcwlanhmt8380`（补丁版）驱动 RUNNING、出现 `WLAN` 网卡 → 自动关联 WPA2‑PSK AP、DHCP 取址、ping 网关/外网 0% 丢失；Edge（`--no-sandbox --disable-gpu`）可正常打开网页 |
 
 上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
