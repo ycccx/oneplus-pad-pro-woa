@@ -17,6 +17,15 @@
 | 封 MP4 可播放 | 把硬编 H.264 裸流封成 MP4（`avcC` + 4 字节长度前缀）后用 SourceReader 解：`30` 帧 / `109 ms` |
 | 注册表 | CLSID `{7A85501D-3C14-4F90-B217-5348454E4701}`（decoder）/ `{…-4702}`（encoder）→ `System32\WinQcomIrisMft.dll`；`MediaFoundation\Transforms\Categories` 下 decoder `d6c02d4b-…`、encoder `f79eac7d-…` |
 
+### 补充验收（2027-01-01 03:1x 补测）
+
+| 项目 | 结果 |
+|---|---|
+| D3D11VA 桥（`WinQcomIrisMft.dll` 导出 `QcomIrisD3d11VaCreateVideoDevice` / `…CreateVideoContext` / `…CreateOutputView` / `…ReleaseOutputView`；其 vtbl 与 `d3d11.h` 的 `ID3D11VideoDevice` / `ID3D11VideoDecoder` / `ID3D11VideoContext` 槽位对齐） | 设备报告 7 个 profile（H.264 VLD NoFGT/FGT、HEVC VLD Main/Main10、VP9 P0/10-bit P2、AV1 P0）；`CheckVideoDecoderFormat(NV12)=1`；config count=1（`ConfigBitstreamRaw=2`、`MinRenderTargetBuffCount=4`）；`CreateVideoDecoder` hr=0。H.264 640×360：30/30 AU 解出（首帧 640×384 stride 对齐、crop 640×360、NV12 depth 8、pixlen 368,640、nonzero 353,170、y_avg 138），32 ms；HEVC 640×360：30/30（pixlen 368,640、nonzero 368,539、y_avg 138），31 ms |
+| 10-bit HEVC（P010 输入 → HEVC Main10） | 编码 `enc10`：30 帧 → `out_samples=30 bytes_out=662,235 elapsed_ms=125`，`HEVC_NAL: VPS=1 SPS=1 PPS=1 IDR=1 OTHER=29`；回解：`STREAM_CHANGE → 640x360 subtype 30313050-0010 (P010)`，`DEC_DONE frames=30`（110 ms） |
+| 4K 3840×2160（30 帧；编码耗时含测试工具在 CPU 上现填合成帧） | 编 H.264：30 帧 2,288,338 B / 1,203 ms（≈25 fps）；编 HEVC：30 帧 1,752,757 B / 1,125 ms（≈27 fps）；解 H.264：30 帧 / 328 ms（≈91 fps）；解 HEVC：30 帧 / 563 ms（≈53 fps）；回解首帧 y_avg 138、非零 ≈8.29M/8.29M |
+| 系统播放器 | 注册表 `.mp4 → WMP11.AssocFile.MP4` 指向 x86 legacy `wmplayer.exe`：Session 1 启动后 2 s 内进程即退出（对照组标准 H.264 `sample360.mp4` 同样如此，Application 日志无记录）→ WoA 上 legacy WMP 自身环境问题，与编解码无关。可播放性由 MF SourceReader（含封 MP4 后解 30 帧）与 D3D11VA 桥回解证实；ARM64 的 `Microsoft.ZuneMusic`（Media Player）包存在 |
+
 ## 硬件事实（从 OPD2404 stock DT 核对）
 
 - `/soc/qcom,vidc@aa00000`：`qcom,sm8650-vidc-v2`，reg `0x0aa00000` len `0xf0000`，`interrupts = <0 174 4>`（SPI 174）
@@ -77,8 +86,8 @@ SM8650 的 Iris 固件是 **vendor-signed**（主线 `sm8650.dtsi` 注释："IRI
 
 ## 已知限制 / 待办
 
-- 目前是 **poll_mode**（无中断）；性能未压测（`sr` 400 帧 / 984 ms ≈ 400 fps@360p 已足够说明通路）。
-- 编码测试用 8-bit NV12 输入；P010（10-bit HEVC）与 4K 未在本机测。
+- 目前是 **poll_mode**（无中断）；4K 30 帧编 ≈25–27 fps / 解 ≈53–91 fps（含测试工具 CPU 合成帧开销，非严格基准）。
+- 已验证 8-bit NV12 与 10-bit P010（HEVC Main10）编码，及 4K 3840×2160 编/解；D3D11VA 桥的零拷贝 `IMFDXGIBuffer` 纹理路径在设备上未单独跑（VM host 单测 `d3d11va_bridge_host` 通过；设备上验证的是桥的 COM 接口 + 内存输出 view）。
 - 固件必须来自本机 Android 的 `/vendor/firmware/vpu33_4v.mbn`（不同厂商签名的不能过 TZ）。
 - 驱动 / MFT 用本地测试证书签名（与 GPU / 触摸驱动相同的流程）。
 - MFT 源码里的显示名为 "SM8550 Iris v3 …"（上游字符串，未改）。
