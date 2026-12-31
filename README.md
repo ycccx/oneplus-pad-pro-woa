@@ -1,12 +1,13 @@
 # OnePlus Pad Pro (OPD2404) Windows on ARM 驱动补丁
 
-一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集与板级工具，包含三部分：
+一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集与板级工具，包含四部分：
 
 1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0011`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
 3. **WCN7850 Wi‑Fi bring-up**（`tools/wcn7850_pcie_loader/` + `docs/WIFI-WCN7850.md`：自研 UEFI loader 完成 PCIe0 上电 + ACPI MCFG/SSDT 安装 + 链入 Windows；Windows 侧配合 `tb710wcn` 中断桥与补丁版 `qcwlanhmt8380` 驱动跑通 Wi‑Fi）
+4. **WCN7850 蓝牙 bring-up**（`docs/BLUETOOTH-WCN7850.md`：`tb710bt` BTHX 下层过滤驱动 + BthMini/BthPort 带起控制器 → 设置「添加设备」可扫描；手机发起配对弹原生「为设备配对」PIN 窗，确认后 HCI `0x042C` → Simple Pairing Complete 0x00；并记录中途挡路的「整盘 ACL 被洗成 Everyone:FC → UWP/AppContainer 0x80070005」根因与修复）
 
-> 状态：Alpha / 研究性补丁。已在 OnePlus Pad Pro (OPD2404) 实机验证 Windows 11 ARM64 启动到真实 Adreno 750 GPU 桌面、跑通 GravityMark 基准，以及 WCN7850 Wi‑Fi 连接上网；其他设备复用前需自行验证。
+> 状态：Alpha / 研究性补丁。已在 OnePlus Pad Pro (OPD2404) 实机验证 Windows 11 ARM64 启动到真实 Adreno 750 GPU 桌面、跑通 GravityMark 基准、WCN7850 Wi‑Fi 连接上网，以及蓝牙扫描 + 手机配对/服务枚举；其他设备复用前需自行验证。
 
 ---
 
@@ -46,6 +47,7 @@
 | D3D12（离屏） | 设备/队列/命令表/fence/clear/读回全部成功（蓝像素正确） |
 | 刷新率切换 | 3000×2120 下 30/48/50/60/90/120/144 Hz 档位齐全。**控件层已修复（补丁 0011）**：① 原 KMD 把 UEFI 留下的 60 Hz 时序误报为 120，首次提交 120 时没有真正切频（`DispStart` 重置 `g_HwPanelHz`）；② 144 Hz（htotal 738→615）漏改 `DSI_ACTIVE_H`/DPU `DISP_HCTL`/`DISP_DATA_HCTL`；③ `PROG_FETCH_START` 按 vtotal 相对公式错算（144 仍停在 `2331*738+1`→越界，90/30 算成 760/7043 行），导致 DPU 停帧、DSI 视频引擎停摆（`STATUS0 0x2008→0x2000`）和 90 Hz 花屏/黑屏；④ DCS 与双缓冲时序未同帧调度。修复后自动扫频日志（KMD 0016）**7 档双向切换全部成功**：每次 `HW DFPS switch` 后 `st=0x2008/0x2008`、`tot/actH/vper/fetch` 回读正确、无 abort；**已实测验收（2026-12-31 晚）：7 档画面全部正常，144 Hz 体感比 120 Hz 更流畅；并在 Edge 中打开 testufo.com/refreshrate 逐档核对，UFO 实测刷新率与所选档位一致** |
 | Wi‑Fi（WCN7850，2026-12-31） | 自研 UEFI `PcieWifiLoader.efi` 点亮 PCIe0（`ltssm=0x111 linkup=1`）→ Windows 枚举出 `ACPI\PNP0A08`、`17CB:0113`(RC)、`17CB:1107`(WCN7850) → `tb710wcn` 中断桥 OK（GICv3‑MBI SPI 800..815，中断计数持续增长）→ `qcwlanhmt8380`（补丁版）驱动 RUNNING、出现 `WLAN` 网卡 → 自动关联 WPA2‑PSK AP、DHCP 取址、ping 网关/外网 0% 丢失；Edge（`--no-sandbox --disable-gpu`）可正常打开网页 |
+| 蓝牙（WCN7850 UART，2027-01-01） | `tb710bt` 1.0.0.12（BTHX lower filter；caps `MaxAclTransferInSize=1025 / ScoSupport=2 / MaxScoChannels=1` 过 `BthMini` 26100.9444 强校验）→ 固件 `hmtbtfw20.tlv` + `hmtnv20.bin` 下载、`HCI_Reset` OK、controller READY → 修好整盘 ACL（`C:\Windows` 继承恢复 + split 资源包 ACL）后：设置 → 蓝牙 →「添加设备」→ DevicesFlow 扫描列表出现周围设备（HCI `0x0401` Inquiry ×3、`0x200C` LE Scan、`0x3E` LE Adv Report ~3300 条）；手机发起配对 → 原生「为设备配对」PIN 窗 → 点「是」→ HCI `0x042C User Confirmation Request Reply` → `0x36 Simple Pairing Complete status=0x00` → Link Key → 服务节点（Avrcp / Object Push / PAN NAP / Phonebook PSE）枚举 |
 
 上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
 - 驱动为**本地测试签名**（自签证书）；正式分发/日常使用请使用自签名安装流程或自行处理签名。
@@ -61,6 +63,7 @@ patches/gpu/     tb710gpu 驱动补丁 0001–0011（git am 可用）
 patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
+docs/BLUETOOTH-WCN7850.md  WCN7850 蓝牙 bring-up 记录（驱动/固件/UWP-ACL 排障/验证）
 tools/gpu_probes/      GPU 能力自测程序（Vulkan/D3D11/OpenGL/D3D12/刷新率）
 tools/wcn7850_pcie_loader/  PCIe0 上电 loader（UEFI 应用）+ WCN7850 SSDT 源码 + Windows 安装/验证脚本
 ```
@@ -126,6 +129,7 @@ git am /path/to/patches/uefi/*.patch
 - **通用 GPU 修复（0005–0010）**：针对 `tb710gpu` KMD 的内存管理与调度/资源/逃逸路径问题（0010 对任何使用 Turnip WSI 的 SM8650/SM8550 平板都是必要项，只要其 KMD 同样未实现这些逃逸），理论上适用于同源代码派生（其他使用 `tb710gpu` 的 Snapdragon 8 Gen 3 WoA 设备），建议按补丁逐个评审。
 - **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。**内存频率/带宽未验证**。
 - **WCN7850 Wi‑Fi（`tools/wcn7850_pcie_loader/`）**：loader 是 OPD2404 专属参数（TLMM pin tile `0x0F100000`、GPIO 94/95/96/16/17、电源轨在各机 cmd‑db 名、PHY/SM 表、SMMU SID/门铃地址）——移植到其他 SM8650 平板需换成该机 DT 参数，并**先核对 TLMM pin tile 基址**（写错会 SoC 硬锁 → `900E`）；`tb710wcn`/`qcwlanhmt8380` 是上游第三方驱动，按各自许可获取与签名。
+- **WCN7850 蓝牙（`docs/BLUETOOTH-WCN7850.md`）**：`tb710bt` 只是挂在 BthMini 之下的 BTHX lower filter，改动点为 BTHX 能力字段（`MaxAclTransferInSize=1025 / ScoSupport=2 / MaxScoChannels=1`，为过 `BthMini.sys` 26100.9444 的强校验）与 INF `AddService` flags=0；驱动源码未随本仓库发布。该文档 §3–§4 的「整盘 ACL 被洗成 Everyone:FC → AppContainer 0x80070005 → 所有 UWP/Toast/DevicesFlow 瘫痪」不是 OPD2404 专属问题：凡遇到「进程能起但内置 UWP 全部秒崩 + AppModel 0x80070057 + ShellExperienceHost 崩在 Windows.UI.Xaml」的 Windows 机器，都可以先 `icacls` 看一眼系统盘 ACL。
 
 ---
 
