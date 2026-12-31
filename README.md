@@ -1,13 +1,32 @@
 # OnePlus Pad Pro (OPD2404) Windows on ARM 驱动补丁
 
-一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁集与板级工具，包含四部分：
+一加平板 Pro（OnePlus Pad Pro，OPD2404，骁龙 8 Gen 3 / Adreno 750）在 Windows 11 ARM64 上的板级驱动修复补丁、工具与排障记录。本仓库的内容分四部分（见「本仓库包含」），先看目前已经在实机上跑通的进度：
+
+## 已取得的进展
+
+截至 2027-01-01，均为本机 OPD2404 实机验证（其他设备复用前需自行验证）：
+
+| 子系统 | 状态 | 进展 |
+|---|---|---|
+| 启动 | ✅ | caihong UEFI（`fastboot boot` RAM 镜像）启动 Windows 11 ARM64 26H2 到桌面 |
+| 内存 | ✅ | UEFI 高段内存修复（`patches/uefi/0001`）：可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB） |
+| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0011`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929** |
+| Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联 WPA2‑PSK、DHCP、上网正常 |
+| 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
+| 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch`；仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
+| 视频硬解 / 硬编 | 🔜 计划中 | Iris VPU 3.3（QcomIris）移植评估中（OPD2404 的 `qcom,vidc@aa00000` / VideoCC / RSC / carveout / SPI 174 与 SM8650 VPU 3.3 驱动常量一致） |
+| 音频 / 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
+
+另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
+
+## 本仓库包含（四部分）
 
 1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0011`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
 3. **WCN7850 Wi‑Fi bring-up**（`tools/wcn7850_pcie_loader/` + `docs/WIFI-WCN7850.md`：自研 UEFI loader 完成 PCIe0 上电 + ACPI MCFG/SSDT 安装 + 链入 Windows；Windows 侧配合 `tb710wcn` 中断桥与补丁版 `qcwlanhmt8380` 驱动跑通 Wi‑Fi）
 4. **WCN7850 蓝牙 bring-up**（`docs/BLUETOOTH-WCN7850.md`：`tb710bt` BTHX 下层过滤驱动 + BthMini/BthPort 带起控制器 → 设置「添加设备」可扫描；手机发起配对弹原生「为设备配对」PIN 窗，确认后 HCI `0x042C` → Simple Pairing Complete 0x00；并记录中途挡路的「整盘 ACL 被洗成 Everyone:FC → UWP/AppContainer 0x80070005」根因与修复）
 
-> 状态：Alpha / 研究性补丁。已在 OnePlus Pad Pro (OPD2404) 实机验证 Windows 11 ARM64 启动到真实 Adreno 750 GPU 桌面、跑通 GravityMark 基准、WCN7850 Wi‑Fi 连接上网，以及蓝牙扫描 + 手机配对/服务枚举；其他设备复用前需自行验证。
+> 状态：Alpha / 研究性补丁。其他设备复用前需自行验证。
 
 ---
 
