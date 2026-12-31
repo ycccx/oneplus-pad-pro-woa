@@ -15,7 +15,8 @@
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
 | 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch`；仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
-| 音频 / 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
+| 音频 | 📋 调研评估完成（未实施） | 本机为 WCD939x + 6×AW882xx（I²S1，TLMM gpio121–124）；同 SoC 的 Lenovo TB710FU 有开源音频实现可参考，但 caihong UEFI 尚未启动 ADSP（无 PIL），这是第一前置条件；路线/里程碑见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md) |
+| 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
 
 另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
 
@@ -85,6 +86,7 @@ docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
 docs/BLUETOOTH-WCN7850.md  WCN7850 蓝牙 bring-up 记录（驱动/固件/UWP-ACL 排障/验证）
 docs/VIDEO-IRIS-SM8650.md  Iris VPU 3.3 硬件视频编解码（QcomIris KMD + MF MFT）移植记录与验证
+docs/AUDIO-SM8650.md  音频可行性评估（硬件事实 / ADSP 缺口 / 路线与里程碑，未实施）
 tools/gpu_probes/      GPU 能力自测程序（Vulkan/D3D11/OpenGL/D3D12/刷新率）
 tools/wcn7850_pcie_loader/  PCIe0 上电 loader（UEFI 应用）+ WCN7850 SSDT 源码 + Windows 安装/验证脚本
 ```
