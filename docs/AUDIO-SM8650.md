@@ -36,6 +36,14 @@
 | M3 | PortCls WaveRT 端点（系统默认设备、音量/静音） | 设置→声音可见并可播放 |
 | M4（可选） | WCD939x 麦克风 / 耳机（SoundWire） | 录音/耳机验证 |
 
+## 4.1 M0 只读采集结果（2027-01-01，Android 侧）
+
+- **ADSP 固件**：`/vendor/firmware_mnt/image/adsp.mdt` + `adsp.b00..b56`（缺 b24/b55）、`adsp_dtb.mdt` + `adsp_dtb.b00..b02`；离线校验 41 个 LOAD 段落在 `adspslpi` 预留 `0x9df00000+0x5280000` 内，dtb 段落在 `0x9de80000+0x80000` 内，段文件齐全、无重定位。Android 运行态 ADSP 正常运行（`remoteproc-adsp state=running`），GPR 域 spf_core/audio-pkt/q6prm 齐全。
+- **功放**：6 只 **AW88261**（dmesg chip id 0x2113）全部在 Android 上 probe 成功 —— `i2c-7`（GENI `0x990000`）34/35/37 → `sound-channel` 0/2/6；`i2c-4`（GENI `0x99c000`）34/35/37 → 1/3/5；**无复位 GPIO、无中断脚**；校准检查关闭，re/f0 用默认值（6000 mΩ / 900）。
+- **ACF**（`/odm/firmware/aw882xx_acf.bin`，4,976 B）：8 通道 music profile，每通道 57 对寄存器；通道间仅 `0x06/0x07/0x08` 不同，`0x07` 编码 TDM slot（0..7），`0x06/0x08` 分两组（ch0/1/4/5/7 与 ch2/3/6）。
+- **拓扑**：声卡 `pineapple-mtp-snd-card`，扬声器后端 `TDM-LPAIF-RX-SECONDARY`（PCM 23，multicodec），TLMM gpio121/123/122/124 = `i2s1_*`，6 个 slot 为 {0,1,2,3,5,6}。
+- **路线 A 静态验证通过**：公开的 SM8550 Windows 驱动 `s23-windows-11`（MIT）与 `QcomAudio`（AGPL-3.0）都在 Windows 内核里用 `smc #0` 调 SCM/PAS 自启 ADSP（PAS_ID: ADSP=1、ADSP_DTB=36；先 dtb 后主镜像；`PAS_INIT_IMAGE`/`PAS_AUTH_AND_RESET` 等），S23 真机实测播放通过，可直接作为 M1 改板底座（改 SM8650 的 carveout 地址/投票/SMP2P 等）。
+- **内存前提**：当前启动镜像（ramfix-v3 变体）把 `PIL_Reserved` 截到 `0x9B000000` 并在高段放开，ADSP carveout（`0x9de80000..0xA3180000`）不在 Windows 内存图内，不会被 Windows 分配。
 ## 5. 风险与结论
 
 - 难度：**中高**（比 VPU 高——多了 ADSP 启动的固件/TZ 不确定性；比摄像头低——不需要 ISP/3A/AVStream 全新子系统，扬声器外放路径不依赖 SoundWire codec）。
