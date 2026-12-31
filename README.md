@@ -138,4 +138,13 @@ git am /path/to/patches/uefi/*.patch
 
 ## 许可与免责声明
 
-本仓库仅包含补丁文本与文档，按“现状”提供，不附带任何明示或暗示担保；使用风险自负。补丁所基于的上游代码版权归其各自作者所有，并遵循其各自许可证。若您是相关代码作者并希望调整署名/内容，请提出 issue。
+本仓库采用**分目录许可**（整体 SPDX：`MIT AND AGPL-3.0-only AND BSD-2-Clause-Patent`）：
+
+| 路径 | 许可 | 说明 |
+|---|---|---|
+| 其余原创内容（`tools/gpu_probes/`、`tools/wcn7850_pcie_loader/` 下除 `efi_min.h` 外的源码/脚本、`docs/`、`README.md`） | MIT（见根目录 [`LICENSE`](LICENSE)） | 本项目原创补丁、探针、PCIe/Wi-Fi loader 与文档 |
+| `patches/gpu/` | AGPL-3.0-only（见 [`patches/gpu/LICENSE`](patches/gpu/LICENSE)） | 基于 [TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) `drivers/tb710gpu`（AGPL-3.0）的衍生补丁，必须遵循上游 AGPL-3.0 |
+| `patches/uefi/` | BSD-2-Clause-Patent（见 [`patches/uefi/LICENSE`](patches/uefi/LICENSE)） | 基于 [caihong-UEFI](https://github.com/ABC9118/caihong-UEFI)（BSD-2-Clause-Patent）的衍生补丁 |
+| `tools/wcn7850_pcie_loader/efi_min.h` | BSD-2-Clause-Patent | 由 EDK2 头文件（`UefiSpec.h` 等）自动生成 |
+
+本仓库仅包含补丁文本、原创源码与文档，按“现状”提供，不附带任何明示或暗示担保；使用风险自负。补丁所基于的上游代码版权归其各自作者所有，并遵循其各自许可证。第三方二进制（`adreno740_d3d11umd.dll`、`vulkan_freedreno.dll`、`qcwlanhmt8380`、`tb710wcn` 等）不在本仓库中，请按各自许可获取与使用。若您是相关代码作者并希望调整署名/内容，请提出 issue。
