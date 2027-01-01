@@ -71,3 +71,10 @@
 - 难度：**中高**（比 VPU 高——多了 ADSP 启动的固件/TZ 不确定性；比摄像头低——不需要 ISP/3A/AVStream 全新子系统，扬声器外放路径不依赖 SoundWire codec）。
 - 最大风险集中在 ADSP 启动；功放部分有本机 Android 的 ACF/校准文件与 awinic 开源 HAL 可反推。
 - 所有改动仍遵循项目约束：不动 Android 分区/数据、走测试签名与 ROOT\ 软节点、改前备份并留回滚路径、不破坏已修好的 GPU / Wi‑Fi / 蓝牙 / 触控。
+
+## 4.4 M3/M4：扬声器出声验收（2027-01-02）
+
+- **M3**：I2C 初始化 6 颗 AW88261（i2c-7=0x990000 → 0x34/0x35/0x37 = ch0/2/6；i2c-4=0x99c000 → 0x34/0x35/0x37 = ch1/3/5；仅 0x06/0x07/0x08 三对寄存器按通道不同，ACF 取自本机 `/odm/firmware/aw882xx_acf.bin`），TDM-LPAIF-RX-SECONDARY（TLMM gpio121/123/122/124，8 slot，6 slot {0,1,2,3,5,6}），1kHz 测试音逐颗验证 6 个扬声器均有声。
+- **M4（pull-DMA + CPU-DSP）**：`tb710adsp` v1.0.0.31 — AudioReach `SH_MEM_PULL_PUSH_CFG` pull 硬件 DMA 环（122880 B = 8×15360 B，10 ms/块）+ `pad_dsp`（BSD-2-Clause，源自 xin1104/oneplus-pad-pro-macos `PadAudioDsp`，改写为内核 freestanding）在 CPU 上做分频/保护 DSP；泵线程 2 ms 轮询，首块 fade-in，停播后 2 块零排空再下电。`tb710aud` v1.0.0.5 — PortCls WaveRT + Topology 端点（`ROOT\TB710AUDIO\0000` = `OPD2404 Speakers`），`IOCTL_ADSP_STREAM_*` 桥接 `tb710adsp`。
+- **实机结果**：全新 RAM boot 后 `adsp_ctl.exe run 1..10,13..20`（`dm=0x001FC3FE sv=0x6`）→ 端点 Enabled / Status OK / 默认播放设备；CoreAudio 音量可读写（4%→25%）；Edge 播放视频**有声音**。用户听感：**整体听感正常可接受，低概率出现异常（偶有噪音/短暂破音）；起播瞬间可能较差（疑与当时 GPU 卡顿相关，kmd_0017 修复后待复验）**。
+- 源码：`tools/adsp_pil_probe/`（tb710adsp.c / pad_dsp.c / aw88261_acf_table.h / adsp_ctl.c，stage 1–25）、`tools/adsp_pil_probe/aud_m4/`（tb710aud.cpp / tb710aud.inf）。

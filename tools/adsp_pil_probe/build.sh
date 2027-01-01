@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
-# Build TB710ADSP staged probe driver + adsp_ctl on Linux cross-compiler host.
-# Requirements:
-#   - clang + lld-link (LLVM) for aarch64-pc-windows-msvc freestanding driver
-#   - llvm-mingw (aarch64-w64-mingw32-clang) for user-mode adsp_ctl.exe
-#   - QcomScm.h / QcomRpmh.h / QcomRpmh.c from UniXNU/UniXNU-sm8550-common (BSD-2-Clause-Patent)
-#     set IRISKIT to the directory containing QcomRpmh.c, or RISCPATH containing QcomRpmh.c.
-#   - QcomGlink.c / QcomGlink.h ship in this directory (vendored from UniXNU, BSD-2-Clause-Patent,
-#     with a small OPD2404 extension for late-ACK of a remote-initiated OPEN)
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-KIT="${KIT:-/path/to/SM8550Kit/include}"        # win_nt_min.h, winsheng_klog.h (or equivalent minimal ntoskrnl headers)
-IRISKIT="${IRISKIT:-/path/to/qcom_kits}"         # QcomScm.h, QcomRpmh.h, QcomRpmh.c
-LIBDIR="${LIBDIR:-/path/to/wdk/um}"              # directory containing ntoskrnl.lib for ARM64
-export PATH="${LLVM_MINGW_BIN:-/path/to/llvm-mingw/bin}:$PATH"
+ROOT=/var/tmp/adsp_build
+KIT=/var/tmp/iris_build/drivers/upstream-ref/SM8550Kit/include
+IRISKIT=/var/tmp/iris_build/drivers/upstream-ref/QcomIris/kits/sm8550
+LIBDIR=/var/tmp/iris_build/drivers/tb710iris/out/kmd
+FREEST=/var/tmp/iris_build/drivers/tb710iris/inc_freestanding
+K32_LIB=/var/tmp/iris_build/drivers/wdk-26100/sdk-arm64-um/c/um/arm64/kernel32.Lib
+export PATH=/var/tmp/iris_build/bin:$PATH
+mkdir -p "$ROOT/out" "$ROOT/pkg"
 
-CFLAGS="--target=aarch64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable"
+CFLAGS="--target=aarch64-pc-windows-msvc -ffreestanding -fno-builtin -fno-stack-protector -mno-stack-arg-probe -mgeneral-regs-only -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-but-set-variable"
 
-clang $CFLAGS -I"$ROOT" -I"$KIT" -I"$IRISKIT" -c "$ROOT/tb710adsp.c" -o "$ROOT/tb710adsp.obj"
-clang $CFLAGS -I"$IRISKIT" -c "$IRISKIT/QcomRpmh.c" -o "$ROOT/QcomRpmh.obj"
-clang $CFLAGS -DKERNEL -I"$ROOT" -c "$ROOT/QcomGlink.c" -o "$ROOT/QcomGlink.obj"
-lld-link /NOLOGO /DRIVER:WDM /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT /TSAWARE:NO /INCREMENTAL:NO /ENTRY:DriverEntry /OUT:"$ROOT/tb710adsp.sys" "$ROOT/tb710adsp.obj" "$ROOT/QcomRpmh.obj" "$ROOT/QcomGlink.obj" "$LIBDIR/ntoskrnl.lib"
+# 1) kernel driver
+clang $CFLAGS -I"$ROOT" -I"$KIT" -I"$IRISKIT" ${FREEST:+-I"$FREEST"} -c "$ROOT/tb710adsp.c" -o "$ROOT/out/tb710adsp.obj"
+clang $CFLAGS -I"$ROOT" -c "$ROOT/pad_dsp.c" -o "$ROOT/out/pad_dsp.obj"
+clang $CFLAGS -I"$IRISKIT" -c "$IRISKIT/QcomRpmh.c" -o "$ROOT/out/QcomRpmh.obj"
+clang $CFLAGS -DKERNEL -I"$ROOT" -c "$ROOT/QcomGlink.c" -o "$ROOT/out/QcomGlink.obj"
+lld-link /NOLOGO /DRIVER:WDM /SUBSYSTEM:NATIVE,10.00 /OSVERSION:10.0 /BASE:0x1C0000000 /DYNAMICBASE /HIGHENTROPYVA /FIXED:NO /NXCOMPAT /TSAWARE:NO /INTEGRITYCHECK /INCREMENTAL:NO /ENTRY:DriverEntry /OUT:"$ROOT/out/tb710adsp.sys" "$ROOT/out/tb710adsp.obj" "$ROOT/out/QcomRpmh.obj" "$ROOT/out/QcomGlink.obj" "$ROOT/out/pad_dsp.obj" "$LIBDIR/ntoskrnl.lib"
+llvm-readobj --file-headers "$ROOT/out/tb710adsp.sys" | grep -E "Machine|Subsystem|AddressOfEntryPoint" || true
+sha256sum "$ROOT/out/tb710adsp.sys"
 
-aarch64-w64-mingw32-clang -O2 -Wall -Wextra "$ROOT/adsp_ctl.c" -o "$ROOT/adsp_ctl.exe"
-echo "Built tb710adsp.sys and adsp_ctl.exe"
+# 2) user-mode controller
+export PATH="/var/tmp/llvm-mingw/bin:$PATH"
+aarch64-w64-mingw32-clang -O2 -Wall -Wextra "$ROOT/adsp_ctl.c" -o "$ROOT/out/adsp_ctl.exe"
+
+cp "$ROOT/out/tb710adsp.sys" "$ROOT/pkg/"
+cp "$ROOT/tb710adsp.inf" "$ROOT/pkg/"
+ls -lh "$ROOT/out/tb710adsp.sys" "$ROOT/out/adsp_ctl.exe"

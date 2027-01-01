@@ -10,23 +10,24 @@
 |---|---|---|
 | 启动 | ✅ | caihong UEFI（`fastboot boot` RAM 镜像）启动 Windows 11 ARM64 26H2 到桌面 |
 | 内存 | ✅ | UEFI 高段内存修复（`patches/uefi/0001`）：可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB） |
-| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0011`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929** |
+| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0012`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929**；**2027-01-02 补丁 0012（KMD 0017）** 修 fence 轮询 / 1ms 完成上报 / DCVS 活跃地板后，Edge 播放视频 DWM 呈现 **≈10 → 76 fps**（WPR 实测，用户体感明显流畅） |
 | Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联、DHCP、上网正常；已加入抗 PLDR 复位干扰的中断桥补丁（`patches/wifi/0001`，真机验证桥重载与多轮下载稳定） |
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
 | 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch` + 本仓库补丁 [`patches/touch`](patches/touch/README.md)：① 修自编译版 `PsThreadType` 缺 dllimport 导致的开机 `0x1E` 崩溃；② 修 INT 门控空闲忙等，空闲 CPU7 100% → 0–5%。仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
-| 音频 | 🟡 ADSP 启动 + GLINK/GPR 控制通道已打通（扬声器出声进行中） | ADSP PIL 在 Windows 内核通过 SCM/PAS 冷启动成功，stage 1–9 全过，SMP2P `slave-kernel` 报告 `0x6`（`kReady` 就绪）；GLINK 真机打通：`PMIC_RTR_ADSP_APPS` READY（lcid=1/cid=8）→ `adsp_apps` OPEN（lcid=2/cid=6）→ GPR 纯查询 `APM_CMD_GET_SPF_STATE` 收到固件应答 `APM_CMD_RSP_GET_SPF_STATE`（SPF state=1 ONLINE，token 0x77 配对）；尚未出声。驱动源码与踩坑记录见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
+| 音频 | 🟡 已出声（M4，Edge 播放验证） | `tb710adsp` v1.0.0.31（ROOT\TB710ADSP）：M1 ADSP PIL 冷启 → M2 GLINK 通道 + GPR `GET_SPF_STATE` → M3 I2C 6×AW88261 功放 + TDM-LPAIF 通路 → M4 **AudioReach pull-DMA（8ch）+ CPU 分频 DSP（BSD-2，源自 xin1104/oneplus-pad-pro-macos PadAudioDsp）**；`tb710aud` v1.0.0.5（PortCls WaveRT + Topology，`ROOT\TB710AUDIO\0000` = OPD2404 Speakers）已 Enabled / 默认播放设备。**用户听感：整体听感正常可接受、低概率异常（偶有噪音/短暂破音）；起播瞬间可能较差（疑受当时 GPU 卡顿影响，kmd_0017 后待复验）**。CoreAudio 音量可调（4%→25%）。见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
 | 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
 
 另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
 
-## 本仓库包含（五部分）
+## 本仓库包含（六部分）
 
-1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0011`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
+1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0012`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
 3. **WCN7850 Wi‑Fi bring-up**（`tools/wcn7850_pcie_loader/` + `docs/WIFI-WCN7850.md`：自研 UEFI loader 完成 PCIe0 上电 + ACPI MCFG/SSDT 安装 + 链入 Windows；Windows 侧配合 `tb710wcn` 中断桥与补丁版 `qcwlanhmt8380` 驱动跑通 Wi‑Fi）
 4. **WCN7850 蓝牙 bring-up**（`docs/BLUETOOTH-WCN7850.md`：`tb710bt` BTHX 下层过滤驱动 + BthMini/BthPort 带起控制器 → 设置「添加设备」可扫描；手机发起配对弹原生「为设备配对」PIN 窗，确认后 HCI `0x042C` → Simple Pairing Complete 0x00；并记录中途挡路的「整盘 ACL 被洗成 Everyone:FC → UWP/AppContainer 0x80070005」根因与修复）
 5. **caihongtouch 触控驱动补丁**（`patches/touch/0001`–`0002`，基于 caihong-UEFI 的 `scripts/stage3-drivers/touch`：`PsThreadType` dllimport 修复开机 `0x1E`、INT 门控空闲节流把 CPU7 从 100% 降到 0–5%）
+6. **音频驱动（M4 已出声）与按键 helper**：`tools/adsp_pil_probe/`（`tb710adsp` v1.0.0.31）+ `tools/adsp_pil_probe/aud_m4/`（`tb710aud` PortCls WaveRT），`tools/keys/`（`caihongkeys_daily.cs` 音量键/电源键映射）
 
 > 状态：Alpha / 研究性补丁。其他设备复用前需自行验证。
 
@@ -37,7 +38,7 @@
 | 项目 | 结果 |
 |---|---|
 | 系统 | Windows 11 专业中文版 10.0.26300 build 26300（ARM64） |
-| 平台 | caihong UEFI（RAM 启动镜像，`fastboot boot`）+ `tb710gpu` KMD（补丁 0001–0011） |
+| 平台 | caihong UEFI（RAM 启动镜像，`fastboot boot`）+ `tb710gpu` KMD（补丁 0001–0012） |
 | GPU | Qualcomm Adreno 750：`CM_PROB_NONE` / `D3D Status: Enabled` / Feature Levels `12_1`–`1_0_CORE` / WDDM 2.7 |
 | 内存 | 可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB，原高段 12.6 GB 恢复可用） |
 | 桌面 | DWM / Explorer / LogonUI 均由 Adreno 750 渲染并扫描输出（3000×2120 原生） |
@@ -57,6 +58,7 @@
 - 上述 UEFI 内存修复**只恢复内存容量，不保证内存/GPU 频率与带宽正常**（频率属于后续工作）。
 - Vulkan 原生路径在补丁 **0010** 后已完整跑通并在窗口内正常显示；3,929 分高于 D3D11 路径的 3,150 分（原生 Vulkan 少了 DXVK 转译层开销），接近公开榜 Android 原生 Vulkan 在更高分辨率下的水平。
 - 残余已知问题：GravityMark **D3D11** 窗口表面在屏幕上仍为黑色（离屏截图与计分正常）。自研最小 D3D11 测试表明窗口呈现本身正常，定位为 GravityMark/Tellusim D3D11 特定呈现路径问题。
+- 补丁 0012（KMD 0017）后残余：零拷贝直翻（`DispTryImmediateDirectFlip`）仍 0 次（每帧仍走 CPU 扫描输出 ~2 ms）；VSync 帧时序目前只验收 60/144 Hz 两档；音频起播瞬间偶发杂音待复验。
 
 ### 其他已实测确认的 GPU 能力（KMD 0010，2026-12-31）
 
@@ -84,7 +86,7 @@
 ## 仓库内容
 
 ```
-patches/gpu/     tb710gpu 驱动补丁 0001–0011（git am 可用）
+patches/gpu/     tb710gpu 驱动补丁 0001–0012（git am 可用）
 patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
@@ -95,7 +97,8 @@ docs/VIDEO-IRIS-SM8650.md  Iris VPU 3.3 硬件视频编解码（QcomIris KMD + M
 docs/AUDIO-SM8650.md  音频硬件评估 + ADSP PIL 启动与 GLINK/GPR 控制通道实测记录
 tools/gpu_probes/      GPU 能力自测程序（Vulkan/D3D11/OpenGL/D3D12/刷新率）
 tools/wcn7850_pcie_loader/  PCIe0 上电 loader（UEFI 应用）+ WCN7850 SSDT 源码 + Windows 安装/验证脚本
-tools/adsp_pil_probe/    ADSP PIL 分阶段启动 + GLINK/GPR 控制通道验证驱动与用户态控制工具（stage 1–16）
+tools/adsp_pil_probe/    ADSP PIL + GLINK/GPR + AudioReach pull-DMA + 6×AW88261 功放 + CPU DSP 驱动（stage 1–25）与 adsp_ctl 用户态工具；aud_m4/ 为 PortCls WaveRT 端点驱动 tb710aud
+tools/keys/             电源键 / 音量键用户态 helper（caihongkeys.sys → SendInput / 锁屏熄屏）
 ```
 
 ### patches/gpu（tb710gpu）
@@ -113,6 +116,7 @@ tools/adsp_pil_probe/    ADSP PIL 分阶段启动 + GLINK/GPR 控制通道验证
 | 0009 | QSEED 预热池 24 → 4 槽位，释放约 124 MB 低段物理内存 | **通用优化** |
 | 0010 | 实现 `WAIT_SCANOUT_IDLE`（`0x1005`）/ `WAIT_SCANOUT_IDLE_V2`（`0x1007`）与 `SCANOUT_HINT`（`0x1004`）逃逸，修复 Vulkan WSI acquire 返回 `VK_ERROR_DEVICE_LOST` | **通用修复** |
 | 0011 | 修复 DFPS 刷新率切换：识别 UEFI 实际 60 Hz 开机时序、144 Hz 的 DSI/DPU 水平时序与 `PROG_FETCH_START`（固定 VFP 首行 2331）、同帧 DCS + 时序双缓冲、DCS 前状态检查（7 档 120/144/90/60/50/48/30 双向切换） | **设备显示/通用修复** |
+| 0012 | **GPU 卡顿修复（KMD 0017）**：`FencePollMode=1` 让 `HwWaitFenceEx` 改纯内存轮询（300µs 自旋 + 0.5ms 睡眠，不再 arm 坏掉的 BIT20 中断/`DxgkCbSynchronizeExecution`）；新增 1ms KTIMER+KDPC 轮询 `g_TrackQ` 派发 `DXGK_INTERRUPT_DMA_COMPLETED`；DCVS 活跃地板 `MinActiveOpp=4`(500MHz/bw4)+`DcvsBusyFloorPct=35`（注册表可调，`FencePollMode=0` 回旧行为） | **通用修复** |
 
 ### patches/uefi（caihong-UEFI）
 

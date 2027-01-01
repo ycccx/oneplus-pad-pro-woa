@@ -24,7 +24,7 @@ typedef struct {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("usage: adsp_ctl.exe status | run <0..16>\n");
+        printf("usage: adsp_ctl.exe status | run <0..25> [arg] | pos\n");
         return 1;
     }
     HANDLE h = CreateFileW(L"\\\\.\\Tb710AdspPil", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
@@ -56,13 +56,31 @@ int main(int argc, char **argv) {
         return (s.magic == 0x54424453u) ? 0 : 4;
     }
 
+    if (strcmp(argv[1], "pos") == 0) {
+        uint32_t o[4] = { 0, 0, 0, 0 };
+        DWORD got = 0;
+        BOOL ok = DeviceIoControl(h, 0x222418u, NULL, 0, o, sizeof(o), &got, NULL);
+        if (!ok || got < sizeof(o)) {
+            printf("POS_FAIL err=%lu got=%lu\n", (unsigned long)GetLastError(), (unsigned long)got);
+            CloseHandle(h);
+            return 7;
+        }
+        printf("POS play=0x%08lX%08lX idx=%lu state=%lu\n",
+               (unsigned long)o[1], (unsigned long)o[0], (unsigned long)o[2], (unsigned long)o[3]);
+        CloseHandle(h);
+        return 0;
+    }
+
     if (strcmp(argv[1], "run") == 0 && argc >= 3) {
         uint32_t st = (uint32_t)strtoul(argv[2], NULL, 10);
-        if (st > 17) { CloseHandle(h); return 5; }
+        if (st > 25) { CloseHandle(h); return 5; }
+        uint32_t in2[2];
+        in2[0] = st;
+        in2[1] = (argc >= 4) ? (uint32_t)strtoul(argv[3], NULL, 0) : 0u;
         ADSP_STAGE_OUT o;
         memset(&o, 0, sizeof(o));
         DWORD got = 0;
-        BOOL ok = DeviceIoControl(h, IOCTL_ADSP_RUN_STAGE, &st, sizeof(st), &o, sizeof(o), &got, NULL);
+        BOOL ok = DeviceIoControl(h, IOCTL_ADSP_RUN_STAGE, in2, sizeof(in2), &o, sizeof(o), &got, NULL);
         if (!ok || got < sizeof(o)) {
             printf("STAGE %lu IOCTL_FAIL err=%lu got=%lu\n", (unsigned long)st, (unsigned long)GetLastError(), (unsigned long)got);
             CloseHandle(h);

@@ -1,0 +1,385 @@
+diff --git a/drivers/tb710gpu/src/adreno740.h b/drivers/tb710gpu/src/adreno740.h
+index 6cbbb00..33c586f 100644
+--- a/drivers/tb710gpu/src/adreno740.h
++++ b/drivers/tb710gpu/src/adreno740.h
+@@ -339,6 +339,7 @@ PUCHAR AllocPixels(A740_ALLOCATION *Al);
+ PVOID  GartMapVa(ULONGLONG Addr, SIZE_T Bytes, PMDL *Mdl);
+ VOID   GartUnmapVa(PVOID Va, PMDL Mdl);
+ VOID   DdiTrackPollCompletion(BOOLEAN ForceAll);
++VOID   DdiTrackPollCompletionNoArm(VOID);
+ LONG   DdiTrackPendingCount(VOID);
+ VOID   DdiTrackGetStats(PLONG OutSubmits, PLONG OutCompletes);
+ 
+diff --git a/drivers/tb710gpu/src/ddi.c b/drivers/tb710gpu/src/ddi.c
+index 6cb8306..f1ae2b1 100644
+--- a/drivers/tb710gpu/src/ddi.c
++++ b/drivers/tb710gpu/src/ddi.c
+@@ -205,6 +205,20 @@ VOID DdiTrackPollCompletion(BOOLEAN ForceAll)
+     }
+ }
+ 
++/* Fence-poll-only completion drain: scans track queue purely via memory fence reads
++ * and delivers DXGK_INTERRUPT_DMA_COMPLETED to dxgkrnl. Never touches RBBM_INT_EN /
++ * DxgkCbSynchronizeExecution to arm broken RBBM IRQs. Safe at DISPATCH_LEVEL. */
++VOID DdiTrackPollCompletionNoArm(VOID)
++{
++    if (!g_TrackLockInit || g_Adapter == NULL || !g_Adapter->Started) {
++        return;
++    }
++    if (InterlockedCompareExchange(&g_TrackPending, 0, 0) == 0) {
++        return;
++    }
++    (void)DdiTrackDrainPass(g_Adapter, FALSE, NULL);
++}
++
+ static VOID DdiTrackSubmit(A740_ADAPTER *A, ULONG NodeOrdinal, ULONG WddmFence,
+                            ULONG HwFence, ULONG MaxSpanMs, ULONG Flags)
+ {
+diff --git a/drivers/tb710gpu/src/hw.c b/drivers/tb710gpu/src/hw.c
+index 59106ff..5745307 100644
+--- a/drivers/tb710gpu/src/hw.c
++++ b/drivers/tb710gpu/src/hw.c
+@@ -283,6 +283,16 @@ static volatile LONG     g_FenceWaiters = 0;
+ static volatile LONG     g_FenceIrqArmed = 0;
+ static volatile LONG     g_FenceIrqArmCount = 0;
+ static ULONG             g_LastCheckedIrqCount = 0;
++
++/* kmd_0017: fence poll-only mode + 1ms DMA completion poller + active DCVS floor */
++static ULONG             g_FencePollMode = 1u;
++static ULONG             g_MinActiveOpp = 4u;
++static ULONG             g_DcvsBusyFloorPct = 35u;
++static volatile LONG     g_TweakParamsRead = 0;
++static KTIMER            g_FencePollTimer;
++static KDPC              g_FencePollDpc;
++static BOOLEAN           g_FencePollTimerInit = FALSE;
++static VOID HwFencePollDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2);
+ static volatile ULONG    g_LastRbbmFault = 0;
+ 
+ #define GMU_POOL_PAGES     128u /* 6 PT + 116 data (A750 gmu_gen70900.bin: 20+28+20+38+1+1+4+4) */
+@@ -3513,6 +3523,11 @@ VOID HwInit(VOID)
+     g_HwTeardown = 0; g_HwIsrActive = 0;
+     g_FenceIrqArmed = 0; g_FenceIrqArmCount = 0;
+     g_KeepaliveRef = 0;
++    if (!g_FencePollTimerInit) {
++        KeInitializeTimerEx(&g_FencePollTimer, NotificationTimer);
++        KeInitializeDpc(&g_FencePollDpc, HwFencePollDpc, NULL);
++        g_FencePollTimerInit = TRUE;
++    }
+ }
+ 
+ /* Strictly read-only SM8550 GIC-600 Distributor state reader (never writes GICD!) */
+@@ -3609,8 +3624,65 @@ static BOOLEAN HwArmFenceIrqSyncCb(PVOID Context)
+     return TRUE;
+ }
+ 
++static ULONG HwReadTweakParamDword(PCWSTR Name, ULONG Def, ULONG MinV, ULONG MaxV)
++{
++    UNICODE_STRING keyPath, valName;
++    OBJECT_ATTRIBUTES oa;
++    HANDLE hKey = NULL;
++    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
++    ULONG retLen = 0u;
++    ULONG out = Def;
++
++    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno750\\Parameters");
++    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
++    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_READ, &oa)) && hKey != NULL) {
++        RtlInitUnicodeString(&valName, Name);
++        if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &retLen))) {
++            PKEY_VALUE_PARTIAL_INFORMATION info = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
++            if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
++                ULONG v = *(const ULONG *)info->Data;
++                if (v >= MinV && v <= MaxV) out = v;
++            }
++        }
++        ZwClose(hKey);
++    }
++    return out;
++}
++
++static VOID HwFencePollDpc(PKDPC Dpc, PVOID Ctx, PVOID Arg1, PVOID Arg2)
++{
++    UNREFERENCED_PARAMETER(Dpc);
++    UNREFERENCED_PARAMETER(Ctx);
++    UNREFERENCED_PARAMETER(Arg1);
++    UNREFERENCED_PARAMETER(Arg2);
++    if (g_FencePollMode == 0u || g_HwTeardown || !g_HwReady || g_HwWedged) {
++        return;
++    }
++    if (g_Sched.active_fstate != 0u) {
++        return; /* display off / GPU in F2 sleep: do not poke dxgkrnl */
++    }
++    DdiTrackPollCompletionNoArm();
++}
++
++static VOID HwFencePollTimerStart(VOID)
++{
++    LARGE_INTEGER due;
++    if (g_FencePollMode == 0u || !g_FencePollTimerInit) return;
++    due.QuadPart = -10000LL; /* 1 ms relative */
++    KeSetTimerEx(&g_FencePollTimer, due, 1u, &g_FencePollDpc);
++}
++
++static VOID HwFencePollTimerStop(VOID)
++{
++    if (!g_FencePollTimerInit) return;
++    KeCancelTimer(&g_FencePollTimer);
++}
++
+ static VOID HwArmFenceIrq(VOID)
+ {
++    if (g_FencePollMode != 0u) {
++        return; /* fence IRQ delivery to ISR is broken; pure polling mode never arms BIT20 */
++    }
+     if (g_HwTeardown || !g_HwReady || g_HwWedged || g_Kgsl == NULL || KeGetCurrentIrql() > DISPATCH_LEVEL) {
+         return;
+     }
+@@ -4574,97 +4646,126 @@ BOOLEAN HwWaitFenceEx(ULONG Fence, ULONG TimeoutMs, BOOLEAN WedgeOnTimeout)
+     t0 = KeQueryPerformanceCounter(&freq);
+     ULONGLONG limitTicks = (freq.QuadPart > 0) ? ((ULONGLONG)TimeoutMs * (ULONGLONG)freq.QuadPart) / 1000ULL : 0ULL;
+ 
+-    /* If the target fence lives on a secondary ring not currently on hardware, kick preemption
+-     * immediately before micro-spinning so we never waste 500 us spinning on an unscheduled ring. */
+-    if (g_ActiveRings > 1u && KeGetCurrentIrql() <= DISPATCH_LEVEL &&
+-        HwFenceRing(Fence) != g_CurRing) {
+-        HwArmFenceIrq();
+-        if (HwIsFenceDone(Fence)) {
+-            return TRUE;
+-        }
+-    }
+-
+-    /* Fast-path adaptive micro-spin (up to 500 us): covers 3200x2000@120Hz DWM submits
+-     * without paying thread context-switch & DPC wakeup latency. */
+-    if (freq.QuadPart > 0) {
+-        ULONGLONG spinLimit = ((ULONGLONG)freq.QuadPart * 500ULL) / 1000000ULL;
+-        if (limitTicks > 0ULL && spinLimit > limitTicks) {
+-            spinLimit = limitTicks;
+-        }
+-        while ((ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) < spinLimit) {
+-            YieldProcessor();
++    if (g_FencePollMode == 0u) {
++        /* If the target fence lives on a secondary ring not currently on hardware, kick preemption
++         * immediately before micro-spinning so we never waste 500 us spinning on an unscheduled ring. */
++        if (g_ActiveRings > 1u && KeGetCurrentIrql() <= DISPATCH_LEVEL &&
++            HwFenceRing(Fence) != g_CurRing) {
++            HwArmFenceIrq();
+             if (HwIsFenceDone(Fence)) {
+                 return TRUE;
+             }
+         }
+-    }
+-
+-    if (g_FenceEventInit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+-        A740_FENCE_WAITER waiter;
+-        KLOCK_QUEUE_HANDLE lq;
+-        BOOLEAN done = FALSE;
+ 
+-        KeInitializeEvent(&waiter.Event, NotificationEvent, FALSE);
+-        waiter.TargetFence = Fence;
+-
+-        KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+-        InsertTailList(&g_FenceWaiterList, &waiter.Link);
+-        InterlockedIncrement(&g_FenceWaiters);
+-        if (HwIsFenceDone(Fence)) {
+-            RemoveEntryList(&waiter.Link);
+-            InterlockedDecrement(&g_FenceWaiters);
+-            done = TRUE;
++        /* Fast-path adaptive micro-spin (up to 500 us): covers 3200x2000@120Hz DWM submits
++         * without paying thread context-switch & DPC wakeup latency. */
++        if (freq.QuadPart > 0) {
++            ULONGLONG spinLimit = ((ULONGLONG)freq.QuadPart * 500ULL) / 1000000ULL;
++            if (limitTicks > 0ULL && spinLimit > limitTicks) {
++                spinLimit = limitTicks;
++            }
++            while ((ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - t0.QuadPart) < spinLimit) {
++                YieldProcessor();
++                if (HwIsFenceDone(Fence)) {
++                    return TRUE;
++                }
++            }
+         }
+-        KeReleaseInStackQueuedSpinLock(&lq);
+ 
+-        if (done) {
+-            return TRUE;
+-        }
++        if (g_FenceEventInit && KeGetCurrentIrql() == PASSIVE_LEVEL) {
++            A740_FENCE_WAITER waiter;
++            KLOCK_QUEUE_HANDLE lq;
++            BOOLEAN done = FALSE;
++
++            KeInitializeEvent(&waiter.Event, NotificationEvent, FALSE);
++            waiter.TargetFence = Fence;
+ 
+-        for (;;) {
++            KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
++            InsertTailList(&g_FenceWaiterList, &waiter.Link);
++            InterlockedIncrement(&g_FenceWaiters);
+             if (HwIsFenceDone(Fence)) {
++                RemoveEntryList(&waiter.Link);
++                InterlockedDecrement(&g_FenceWaiters);
+                 done = TRUE;
+-                break;
+             }
+-            now = KeQueryPerformanceCounter(NULL);
+-            ULONGLONG elapsed = (ULONGLONG)(now.QuadPart - t0.QuadPart);
+-            if (limitTicks > 0ULL && elapsed >= limitTicks) {
+-                break;
++            KeReleaseInStackQueuedSpinLock(&lq);
++
++            if (done) {
++                return TRUE;
+             }
+-            /* Race-free on-demand one-shot IRQ arm sequence:
+-             * 1. Reset waiter event BEFORE arming BIT(20) so an ISR+DPC firing right after
+-             *    HwArmFenceIrq() leaves waiter.Event signaled.
+-             * 2. Arm BIT(20) at DIRQL (clears stale BIT(20), unmasks BIT(20)).
+-             * 3. Re-check HwIsFenceDone(Fence) BEFORE sleeping -> zero lost-wakeup window! */
+-            KeResetEvent(&waiter.Event);
+-            HwArmFenceIrq();
+-            if (HwIsFenceDone(Fence)) {
+-                done = TRUE;
+-                break;
++
++            for (;;) {
++                if (HwIsFenceDone(Fence)) {
++                    done = TRUE;
++                    break;
++                }
++                now = KeQueryPerformanceCounter(NULL);
++                ULONGLONG elapsed = (ULONGLONG)(now.QuadPart - t0.QuadPart);
++                if (limitTicks > 0ULL && elapsed >= limitTicks) {
++                    break;
++                }
++                /* Race-free on-demand one-shot IRQ arm sequence:
++                 * 1. Reset waiter event BEFORE arming BIT(20) so an ISR+DPC firing right after
++                 *    HwArmFenceIrq() leaves waiter.Event signaled.
++                 * 2. Arm BIT(20) at DIRQL (clears stale BIT(20), unmasks BIT(20)).
++                 * 3. Re-check HwIsFenceDone(Fence) BEFORE sleeping -> zero lost-wakeup window! */
++                KeResetEvent(&waiter.Event);
++                HwArmFenceIrq();
++                if (HwIsFenceDone(Fence)) {
++                    done = TRUE;
++                    break;
++                }
++                LARGE_INTEGER waitTo;
++                waitTo.QuadPart = -20000LL; /* 2 ms fallback; one-shot IRQ+DPC wakes in <10 us */
++                (void)KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, &waitTo);
+             }
+-            LARGE_INTEGER waitTo;
+-            waitTo.QuadPart = -20000LL; /* 2 ms fallback; one-shot IRQ+DPC wakes in <10 us */
+-            (void)KeWaitForSingleObject(&waiter.Event, Executive, KernelMode, FALSE, &waitTo);
+-        }
+ 
+-        KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
+-        RemoveEntryList(&waiter.Link);
+-        InterlockedDecrement(&g_FenceWaiters);
+-        KeReleaseInStackQueuedSpinLock(&lq);
++            KeAcquireInStackQueuedSpinLock(&g_FenceWaiterLock, &lq);
++            RemoveEntryList(&waiter.Link);
++            InterlockedDecrement(&g_FenceWaiters);
++            KeReleaseInStackQueuedSpinLock(&lq);
+ 
+-        if (done || HwIsFenceDone(Fence)) {
+-            return TRUE;
++            if (done || HwIsFenceDone(Fence)) {
++                return TRUE;
++            }
++        } else {
++            for (;;) {
++                if (HwIsFenceDone(Fence)) {
++                    return TRUE;
++                }
++                now = KeQueryPerformanceCounter(NULL);
++                if (limitTicks > 0ULL && (ULONGLONG)(now.QuadPart - t0.QuadPart) >= limitTicks) {
++                    break;
++                }
++                SleepMs(1u);
++            }
+         }
+     } else {
+-        for (;;) {
+-            if (HwIsFenceDone(Fence)) {
+-                return TRUE;
++        /* Pure memory-polling fence wait: short 300 us micro-spin then 0.5 ms sleeps.
++         * Never sleeps 2 ms on waiter.Event (which IRQ never wakes) or re-arms RBBM_INT_EN. */
++        LARGE_INTEGER pFreq = { 0 }, pT0;
++        pT0 = KeQueryPerformanceCounter(&pFreq);
++        if (pFreq.QuadPart > 0) {
++            ULONGLONG pLimit = ((ULONGLONG)TimeoutMs * (ULONGLONG)pFreq.QuadPart) / 1000ULL;
++            ULONGLONG spinTicks = ((ULONGLONG)pFreq.QuadPart * 300ULL) / 1000000ULL;
++            if (spinTicks > pLimit) spinTicks = pLimit;
++            for (;;) {
++                ULONGLONG nowTick = (ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - pT0.QuadPart);
++                if (nowTick >= spinTicks) break;
++                for (ULONG j = 0; j < 16; j++) {
++                    YieldProcessor();
++                    if (HwIsFenceDone(Fence)) return TRUE;
++                }
+             }
+-            now = KeQueryPerformanceCounter(NULL);
+-            if (limitTicks > 0ULL && (ULONGLONG)(now.QuadPart - t0.QuadPart) >= limitTicks) {
+-                break;
++            for (;;) {
++                LARGE_INTEGER dt;
++                ULONGLONG nowTick = (ULONGLONG)(KeQueryPerformanceCounter(NULL).QuadPart - pT0.QuadPart);
++                if (nowTick >= pLimit) break;
++                if (HwIsFenceDone(Fence)) return TRUE;
++                if (g_HwTeardown || g_HwWedged) break;
++                dt.QuadPart = -5000LL; /* 0.5 ms */
++                KeDelayExecutionThread(KernelMode, FALSE, &dt);
+             }
+-            SleepMs(1u);
+         }
+     }
+     if (HwIsFenceDone(Fence)) {
+@@ -5155,6 +5256,17 @@ static BOOLEAN HwDcvsTickLocked(VOID)
+     ULONGLONG curHz = HwSm8650OppToFreqHz(curOpp);
+     /* Smooth proportional target-utilization governor (45% target, [35%,55%] hold, >=75% panic->max) */
+     ULONG busyPct = (ULONG)((busyUs * 100ULL) / elapsedUs);
++    if (g_DcvsBusyFloorPct > 0u && busyPct < g_DcvsBusyFloorPct) {
++        LONGLONG lastSubQpc2 = InterlockedCompareExchange64(&g_LastSubmitQpc, 0, 0);
++        ULONGLONG winUs = (elapsedUs > ((ULONGLONG)A740_DEVFREQ_POLL_MS * 1000ULL))
++                        ? elapsedUs : ((ULONGLONG)A740_DEVFREQ_POLL_MS * 1000ULL);
++        ULONGLONG winTicks = (winUs * (ULONGLONG)freq.QuadPart) / 1000000ULL;
++        if ((lastSubQpc2 > 0 && (ULONGLONG)(now.QuadPart - lastSubQpc2) <= winTicks) ||
++            DdiTrackPendingCount() > 0) {
++            busyPct = g_DcvsBusyFloorPct;
++            busyUs = (elapsedUs * (ULONGLONG)busyPct) / 100ULL;
++        }
++    }
+     ULONGLONG desiredHz = A740DcvsComputeDesiredHz(busyUs, elapsedUs, curHz, HwSm8650OppToFreqHz(maxIdx));
+ 
+     if (g_BoostMinHz > 0ULL) {
+@@ -5165,7 +5277,7 @@ static BOOLEAN HwDcvsTickLocked(VOID)
+         }
+     }
+ 
+-    ULONG minActiveOpp = A740_DCVS_ACTIVE_MIN_OPP_IDX;
++    ULONG minActiveOpp = (g_MinActiveOpp <= maxIdx) ? g_MinActiveOpp : maxIdx;
+     if (minActiveOpp > maxAllowedOpp) {
+         minActiveOpp = maxAllowedOpp;
+     }
+@@ -5227,6 +5339,14 @@ static VOID HwDcvsThreadStart(VOID)
+     HANDLE hThread = NULL;
+     PETHREAD thObj = NULL;
+     if (!g_DcvsStopInit || g_DcvsThread != NULL) return;
++    if (InterlockedCompareExchange(&g_TweakParamsRead, 1, 0) == 0) {
++        g_FencePollMode = HwReadTweakParamDword(L"FencePollMode", 1u, 0u, 1u);
++        g_MinActiveOpp = HwReadTweakParamDword(L"MinActiveOpp", 4u, 0u, 11u);
++        g_DcvsBusyFloorPct = HwReadTweakParamDword(L"DcvsBusyFloorPct", 35u, 0u, 80u);
++    }
++    LogPrint("hw: kmd0017 FencePollMode=%u MinActiveOpp=%u DcvsBusyFloorPct=%u\n",
++             g_FencePollMode, g_MinActiveOpp, g_DcvsBusyFloorPct);
++    HwFencePollTimerStart();
+     KeClearEvent(&g_DcvsStopEvent);
+     if (g_PepBoostCbReg == NULL) {
+         UNICODE_STRING cbName;
+@@ -5248,6 +5368,7 @@ static VOID HwDcvsThreadStart(VOID)
+ 
+ static VOID HwDcvsThreadStop(VOID)
+ {
++    HwFencePollTimerStop();
+     if (g_PepBoostCbReg != NULL) {
+         ExUnregisterCallback(g_PepBoostCbReg);
+         g_PepBoostCbReg = NULL;
