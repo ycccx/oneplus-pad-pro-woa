@@ -68,3 +68,8 @@ cd scripts/stage3-drivers/touch
 ## 许可与来源
 
 `caihongtouch.c` / `wdm_arm64.h` 衍生自 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI)（BSD-2-Clause-Patent），本目录同样按 **BSD-2-Clause-Patent** 发布（见同目录 `LICENSE`）。
+
+## ⚠️ 已知回归（2027-01-02 实机反馈）
+
+- `0002`（cputhrottle）在空闲节流态（dense-slow）下每轮仅做 1 次 GPIO162 采样（`DelayMs(1)` 后再到下一轮，间隔约 1.5–2 ms）；原版 dense 态是 16×125 µs 连续采样窗口。**结果是静置几秒后的第一次单点容易漏检（需再点一次）**。
+- 处理建议：在修复定位前，如需稳妥请只打 `0001`（回滚到上游 v1.4.0.37 原版，代价是 CPU7 回到 ~100% 忙等）。定位方向：节流态需要能覆盖短 INT 脉冲（缩短间隔/恢复采样窗口，或改用 GPIO 中断）。

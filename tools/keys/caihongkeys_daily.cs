@@ -65,6 +65,10 @@ static class Program
 
     static string g_log = @"C:\caihong\keys\caihongkeys_daily.log";
     static bool g_noInput = false;
+    static uint g_heldKey = 0;      /* 0=none, KEY_VOLUP, KEY_VOLDOWN */
+    static int g_heldSince = 0;
+    static int g_lastRepeat = 0;
+    const int REPEAT_DELAY_MS = 500, REPEAT_PERIOD_MS = 120;
 
     static void Log(string s)
     {
@@ -174,17 +178,34 @@ static class Program
                 if (type == EVT_PRESS)
                 {
                     Log("ev press key=0x" + key.ToString("X2"));
+                    if (key == KEY_VOLUP || key == KEY_VOLDOWN)
+                    {
+                        /* long-press auto-repeat: fire on press, then repeat while held */
+                        VolumeTap(key == KEY_VOLUP);
+                        g_heldKey = key;
+                        g_heldSince = Environment.TickCount;
+                        g_lastRepeat = g_heldSince;
+                    }
                 }
                 else if (type == EVT_RELEASE)
                 {
-                    if (key == KEY_VOLUP) { Log("ev VOLUP release dur=" + dur); VolumeTap(true); }
-                    else if (key == KEY_VOLDOWN) { Log("ev VOLDOWN release dur=" + dur); VolumeTap(false); }
+                    if (key == KEY_VOLUP) { Log("ev VOLUP release dur=" + dur); g_heldKey = 0; }
+                    else if (key == KEY_VOLDOWN) { Log("ev VOLDOWN release dur=" + dur); g_heldKey = 0; }
                     else if (key == KEY_POWER)
                     {
                         if (dur > MAX_PWR_HOLD_MS) Log("ev PWR release dur=" + dur + " > max, ignored");
                         else if (dur >= HOLD_MS) Log("ev PWR release dur=" + dur + " (long) - ignored");
                         else { Log("ev PWR release dur=" + dur); HandlerPower(); }
                     }
+                }
+            }
+            if (g_heldKey != 0)
+            {
+                int now = Environment.TickCount;
+                if ((now - g_heldSince) >= REPEAT_DELAY_MS && (now - g_lastRepeat) >= REPEAT_PERIOD_MS)
+                {
+                    VolumeTap(g_heldKey == KEY_VOLUP);
+                    g_lastRepeat = now;
                 }
             }
             Sleep(10);

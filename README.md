@@ -10,12 +10,12 @@
 |---|---|---|
 | 启动 | ✅ | caihong UEFI（`fastboot boot` RAM 镜像）启动 Windows 11 ARM64 26H2 到桌面 |
 | 内存 | ✅ | UEFI 高段内存修复（`patches/uefi/0001`）：可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB） |
-| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0012`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929**；**2027-01-02 补丁 0012（KMD 0017）** 修 fence 轮询 / 1ms 完成上报 / DCVS 活跃地板后，Edge 播放视频 DWM 呈现 **≈10 → 76 fps**（WPR 实测，用户体感明显流畅） |
+| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0012`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929**；**2027-01-02 补丁 0012（KMD 0017）** 修 fence 轮询 / 1ms 完成上报 / DCVS 活跃地板后，Edge 播放视频 DWM 呈现 **≈10 → 76 fps**（WPR 实测，用户体感明显流畅）；7 档刷新率自动验收：30/48/50/60/90/120/144 切换全部 rc=0、DFPS 日志正确，帧率实测 30Hz=31.2fps、60Hz=62.8fps（限帧正确）。自适应刷新率（VRR/LTPO）待办 |
 | Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联、DHCP、上网正常；已加入抗 PLDR 复位干扰的中断桥补丁（`patches/wifi/0001`，真机验证桥重载与多轮下载稳定） |
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
 | 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch` + 本仓库补丁 [`patches/touch`](patches/touch/README.md)：① 修自编译版 `PsThreadType` 缺 dllimport 导致的开机 `0x1E` 崩溃；② 修 INT 门控空闲忙等，空闲 CPU7 100% → 0–5%。仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
-| 音频 | 🟡 已出声（M4，Edge 播放验证） | `tb710adsp` v1.0.0.31（ROOT\TB710ADSP）：M1 ADSP PIL 冷启 → M2 GLINK 通道 + GPR `GET_SPF_STATE` → M3 I2C 6×AW88261 功放 + TDM-LPAIF 通路 → M4 **AudioReach pull-DMA（8ch）+ CPU 分频 DSP（BSD-2，源自 xin1104/oneplus-pad-pro-macos PadAudioDsp）**；`tb710aud` v1.0.0.5（PortCls WaveRT + Topology，`ROOT\TB710AUDIO\0000` = OPD2404 Speakers）已 Enabled / 默认播放设备。**用户听感：整体听感正常可接受、低概率异常（偶有噪音/短暂破音）；起播瞬间可能较差（疑受当时 GPU 卡顿影响，kmd_0017 后待复验）**。CoreAudio 音量可调（4%→25%）。见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
+| 音频 | ✅ 已修复（M4 已出声，听感正常） | `tb710adsp` v1.0.0.31（ROOT\TB710ADSP）：M1 ADSP PIL 冷启 → M2 GLINK 通道 + GPR `GET_SPF_STATE` → M3 I2C 6×AW88261 功放 + TDM-LPAIF 通路 → M4 **AudioReach pull-DMA（8ch）+ CPU 分频 DSP（BSD-2，源自 xin1104/oneplus-pad-pro-macos PadAudioDsp）**；`tb710aud` v1.0.0.5（PortCls WaveRT + Topology，`ROOT\TB710AUDIO\0000` = OPD2404 Speakers）已 Enabled / 默认播放设备。**用户听感：整体听感正常（已验收为已修复）。**CoreAudio 音量可调（4%→25%）。见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
 | 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
 
 另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
@@ -58,7 +58,8 @@
 - 上述 UEFI 内存修复**只恢复内存容量，不保证内存/GPU 频率与带宽正常**（频率属于后续工作）。
 - Vulkan 原生路径在补丁 **0010** 后已完整跑通并在窗口内正常显示；3,929 分高于 D3D11 路径的 3,150 分（原生 Vulkan 少了 DXVK 转译层开销），接近公开榜 Android 原生 Vulkan 在更高分辨率下的水平。
 - 残余已知问题：GravityMark **D3D11** 窗口表面在屏幕上仍为黑色（离屏截图与计分正常）。自研最小 D3D11 测试表明窗口呈现本身正常，定位为 GravityMark/Tellusim D3D11 特定呈现路径问题。
-- 补丁 0012（KMD 0017）后残余：零拷贝直翻（`DispTryImmediateDirectFlip`）仍 0 次（每帧仍走 CPU 扫描输出 ~2 ms）；VSync 帧时序目前只验收 60/144 Hz 两档；音频起播瞬间偶发杂音待复验。
+- 补丁 0012（KMD 0017）后残余：零拷贝直翻（`DispTryImmediateDirectFlip`）仍 0 次（每帧仍走 CPU 扫描输出 ~2 ms）；自适应刷新率（VRR/LTPO）待办。
+- **触控回归（2027-01-02）**：`patches/touch/0002`（cputhrottle）在静置数秒后首次单点可能丢失（需点第二次）。原因：空闲节流态 dense-slow 每轮仅 1 次 GPIO162 采样（~1.5-2 ms 间隔），原来的 dense 态是 16×125 µs 连续窗口，短 INT 脉冲会漏检。如遇此问题请仅使用 0001（回滚到上游 v1.4.0.37 原版，CPU7 回 ~100%）。
 
 ### 其他已实测确认的 GPU 能力（KMD 0010，2026-12-31）
 
