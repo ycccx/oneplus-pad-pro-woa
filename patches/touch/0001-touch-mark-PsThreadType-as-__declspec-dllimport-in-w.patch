@@ -1,0 +1,37 @@
+From 95000f23b063b43f9caafd17a2d4185d4746afda Mon Sep 17 00:00:00 2001
+From: OPD2404 WoA Project <noreply@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 03:04:14 +0800
+Subject: [PATCH 1/2] touch: mark PsThreadType as __declspec(dllimport) in
+ wdm_arm64.h
+
+`extern POBJECT_TYPE *PsThreadType;` had no dllimport decoration. With
+clang/lld (LLVM 21, aarch64-pc-windows-msvc) the reference compiles to
+`adrp x8, PsThreadType; ldr x8, [x8, :lo12:PsThreadType]` and lld resolves the
+symbol to the 12-byte ARM64 import jump thunk (adrp x16; ldr x16,[x16]; br x16)
+it appends after .text. The driver then reads the thunk machine code
+(e.g. 0xf9461e10f00001f0) as the POBJECT_TYPE pointer, and
+ObReferenceObjectByHandle() in TouchLaunchThread() dereferences it -> bugcheck
+0x1E (KMODE_EXCEPTION_NOT_HANDLED) 0xC0000005 with param4 == those thunk bytes.
+
+Mark the declaration dllimport so clang loads the real pointer through the
+__imp_PsThreadType IAT slot.
+---
+ scripts/stage3-drivers/touch/wdm_arm64.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/stage3-drivers/touch/wdm_arm64.h b/scripts/stage3-drivers/touch/wdm_arm64.h
+index b9769a0..46f57af 100644
+--- a/scripts/stage3-drivers/touch/wdm_arm64.h
++++ b/scripts/stage3-drivers/touch/wdm_arm64.h
+@@ -375,7 +375,7 @@ NTKERNELAPI ULONG    ExSetTimerResolution(ULONG DesiredTime, BOOLEAN SetResoluti
+ typedef struct _OBJECT_TYPE *POBJECT_TYPE;
+ NTKERNELAPI NTSTATUS PsCreateSystemThread(HANDLE *ThreadHandle, ULONG DesiredAccess, POBJECT_ATTRIBUTES ObjectAttributes, HANDLE ProcessHandle, PVOID ClientId, PKSTART_ROUTINE StartRoutine, PVOID StartContext);
+ /* ntoskrnl exports a pointer to the thread object-type instance. */
+-extern POBJECT_TYPE *PsThreadType;
++__declspec(dllimport) extern POBJECT_TYPE *PsThreadType; /* v1.4.0.38-cputhrottle: dllimport fixes ldr-from-thunk bugcheck 0x1E */
+ NTKERNELAPI NTSTATUS PsTerminateSystemThread(NTSTATUS ExitStatus);
+ NTKERNELAPI NTSTATUS ObReferenceObjectByHandle(HANDLE Handle, ULONG DesiredAccess, POBJECT_TYPE ObjectType, CCHAR AccessMode, PVOID *Object, PVOID HandleInformation);
+ NTKERNELAPI VOID     ObfDereferenceObject(PVOID Object);
+-- 
+2.56.1.windows.2
+

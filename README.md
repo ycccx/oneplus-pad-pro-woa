@@ -4,7 +4,7 @@
 
 ## 已取得的进展
 
-截至 2027-01-01，均为本机 OPD2404 实机验证（其他设备复用前需自行验证）：
+截至 2027-01-02，均为本机 OPD2404 实机验证（其他设备复用前需自行验证）：
 
 | 子系统 | 状态 | 进展 |
 |---|---|---|
@@ -13,19 +13,20 @@
 | GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0011`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929** |
 | Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联、DHCP、上网正常；已加入抗 PLDR 复位干扰的中断桥补丁（`patches/wifi/0001`，真机验证桥重载与多轮下载稳定） |
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
-| 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch`；仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
+| 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch` + 本仓库补丁 [`patches/touch`](patches/touch/README.md)：① 修自编译版 `PsThreadType` 缺 dllimport 导致的开机 `0x1E` 崩溃；② 修 INT 门控空闲忙等，空闲 CPU7 100% → 0–5%。仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
 | 音频 | 🟡 ADSP 启动 + GLINK/GPR 控制通道已打通（扬声器出声进行中） | ADSP PIL 在 Windows 内核通过 SCM/PAS 冷启动成功，stage 1–9 全过，SMP2P `slave-kernel` 报告 `0x6`（`kReady` 就绪）；GLINK 真机打通：`PMIC_RTR_ADSP_APPS` READY（lcid=1/cid=8）→ `adsp_apps` OPEN（lcid=2/cid=6）→ GPR 纯查询 `APM_CMD_GET_SPF_STATE` 收到固件应答 `APM_CMD_RSP_GET_SPF_STATE`（SPF state=1 ONLINE，token 0x77 配对）；尚未出声。驱动源码与踩坑记录见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
 | 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
 
 另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
 
-## 本仓库包含（四部分）
+## 本仓库包含（五部分）
 
 1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0011`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
 3. **WCN7850 Wi‑Fi bring-up**（`tools/wcn7850_pcie_loader/` + `docs/WIFI-WCN7850.md`：自研 UEFI loader 完成 PCIe0 上电 + ACPI MCFG/SSDT 安装 + 链入 Windows；Windows 侧配合 `tb710wcn` 中断桥与补丁版 `qcwlanhmt8380` 驱动跑通 Wi‑Fi）
 4. **WCN7850 蓝牙 bring-up**（`docs/BLUETOOTH-WCN7850.md`：`tb710bt` BTHX 下层过滤驱动 + BthMini/BthPort 带起控制器 → 设置「添加设备」可扫描；手机发起配对弹原生「为设备配对」PIN 窗，确认后 HCI `0x042C` → Simple Pairing Complete 0x00；并记录中途挡路的「整盘 ACL 被洗成 Everyone:FC → UWP/AppContainer 0x80070005」根因与修复）
+5. **caihongtouch 触控驱动补丁**（`patches/touch/0001`–`0002`，基于 caihong-UEFI 的 `scripts/stage3-drivers/touch`：`PsThreadType` dllimport 修复开机 `0x1E`、INT 门控空闲节流把 CPU7 从 100% 降到 0–5%）
 
 > 状态：Alpha / 研究性补丁。其他设备复用前需自行验证。
 
@@ -70,6 +71,7 @@
 | 蓝牙（WCN7850 UART，2027-01-01） | `tb710bt` 1.0.0.12（BTHX lower filter；caps `MaxAclTransferInSize=1025 / ScoSupport=2 / MaxScoChannels=1` 过 `BthMini` 26100.9444 强校验）→ 固件 `hmtbtfw20.tlv` + `hmtnv20.bin` 下载、`HCI_Reset` OK、controller READY → 修好整盘 ACL（`C:\Windows` 继承恢复 + split 资源包 ACL）后：设置 → 蓝牙 →「添加设备」→ DevicesFlow 扫描列表出现周围设备（HCI `0x0401` Inquiry ×3、`0x200C` LE Scan、`0x3E` LE Adv Report ~3300 条）；手机发起配对 → 原生「为设备配对」PIN 窗 → 点「是」→ HCI `0x042C User Confirmation Request Reply` → `0x36 Simple Pairing Complete status=0x00` → Link Key → 服务节点（Avrcp / Object Push / PAN NAP / Phonebook PSE）枚举 |
 | 视频编解码（Iris VPU 3.3，2027-01-01） | `QcomIris.sys`（SM8650 VPU 3.3 KMD，ROOT\QCOMIRIS 软节点 → poll_mode）+ `WinQcomIrisMft.dll`（MF 解码/编码 MFT，ARM64X + x86）+ OPD2404 原机 `vpu33_4v.mbn`（vendor-signed）。`GET_INFO state=2 fw_rc=0`（fw `14:video-firmware.3.4-…`）；`iris_verify`：`DECODE_H264 ok=1 128x128 bytes=24576 depth=8`，`NV12_VERIFY nonzero=24576/24576 y_avg=116`，`MFT_ENUM H264=2 HEVC=2 VP9=2 AV1=2`；MF SourceReader 硬解 640×360 H.264 MP4 400 帧/984 ms（驱动日志 `IRIS_OPEN 640x360`）；硬编 H.264 30 帧 191,076 B（SPS/PPS/IDR 各 1）→ 回解 30 帧；硬编 HEVC 30 帧 206,750 B（VPS/SPS/PPS/IDR）→ 回解 30 帧；编出的 H.264 封 MP4 后 SourceReader 解 30 帧/109 ms；补测：D3D11VA 桥（`QcomIrisD3d11Va*` vtbl）H.264/HEVC 各 30/30 帧（31–32 ms）；P010 10-bit HEVC 编 30 帧并回解（P010 输出）；4K 3840×2160 30 帧 编 ≈25–27 fps / 解 ≈53–91 fps |
 | ADSP PIL 启动（2027-01-01） | 分阶段 IOCTL 驱动（`ROOT\TB710ADSP`，测试签名）：SMP2P item 429 初始化 → AOSS QMP `adsp load_state=on`（5 ms 被 AOP 消费）→ RPMh TCS1 投票 → PAS 36（DTB，`0x9DE80000`）`INIT_IMAGE`+`MEM_SETUP`+`AUTH_AND_RESET` → PAS 1（ADSP，`0x9DF00000`，55 个 LOAD 段）`INIT_IMAGE`+`MEM_SETUP`+`AUTH_AND_RESET` 全部成功 → SMP2P `slave-kernel = 0x6`（`kReady\|kHandover`，无 Fatal），零蓝屏 |
+| 触控 CPU 占用（2027-01-02） | `patches/touch/0002`（caihongtouch v1.4.0.38-cputhrottle）：空闲时 CPU7 `% Processor Time` **100% → 0–4.7%**、整机 `_Total` 1.4–4%；点/拖坐标上报正常（日志 `EV tip=1`、`int gate off/on`），松手 ~1.2 s 回 `dense-slow`；`build_touch` 用上游同款 `-O0` clang/lld 编译（`patches/touch/README.md` 有完整根因、minidump 证据与编译注意点：`.text` 需 8 字节对齐） |
 | GLINK + GPR 控制通道（2027-01-01 晚） | `tb710adsp` v1.0.0.15（含 `QcomGlink` 状态机）：stage 14 GLINK 握手 `ver=1/1` + 被动 `PMIC_RTR_ADSP_APPS` READY（`lcid=1 rcid=8 sent=1 ack=1 rem=1 up=1 rint=6`）→ stage 15 `adsp_apps` OPEN（`late ack rcid=6` → `lcid=2 rcid=6 up=1 rint=48`）→ stage 16 GPR `APM_CMD_GET_SPF_STATE`（tok=0x77）收到 `len=28 tok=0x77 op=0x02001007 w[0]=0x1`（`APM_CMD_RSP_GET_SPF_STATE`，SPF state=1 ONLINE）；过程零蓝屏零重启，Wi‑Fi/蓝牙/触控/GPU 均正常 |
 
 上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
@@ -87,6 +89,7 @@ patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
 patches/wifi/0001  tb710wcn 中断桥抗 PLDR/复位干扰补丁（hands-off MSI 策略）
+patches/touch/   caihongtouch 补丁：0001 PsThreadType dllimport（修开机 0x1E）+ 0002 INT 门控空闲节流（CPU7 100%→0-5%）
 docs/BLUETOOTH-WCN7850.md  WCN7850 蓝牙 bring-up 记录（驱动/固件/UWP-ACL 排障/验证）
 docs/VIDEO-IRIS-SM8650.md  Iris VPU 3.3 硬件视频编解码（QcomIris KMD + MF MFT）移植记录与验证
 docs/AUDIO-SM8650.md  音频硬件评估 + ADSP PIL 启动与 GLINK/GPR 控制通道实测记录
@@ -145,6 +148,17 @@ cd caihong-uefi
 git am /path/to/patches/uefi/*.patch
 ```
 
+### 触控驱动（caihongtouch）
+
+```bash
+git clone https://github.com/ABC9118/caihong-UEFI.git caihong-uefi
+cd caihong-uefi
+git am /path/to/patches/touch/*.patch
+cd scripts/stage3-drivers/touch && build.bat   # clang --target=aarch64-pc-windows-msvc -O0 + lld-link + WDK ARM64 libs
+```
+
+> 若 `lld-link` 报 `misaligned ldr/str offset`：`.text` 大小需要是 8 的倍数，调 `TouchTextAlignPad()` 的 nop 数（见 `patches/touch/README.md`）。
+
 > 注意：本仓库只提供源码补丁，**不包含**任何固件镜像、签名证书、微软/高通专有二进制。
 > 参考实现还使用了 SharkyWoA 生态的 UMD（`adreno740_d3d11umd.dll`，含 DXVK）与 Mesa Turnip（`vulkan_freedreno.dll`）——这些不属于本仓库，请遵循各自的上游许可与来源获取。
 
@@ -155,6 +169,7 @@ git am /path/to/patches/uefi/*.patch
 - **设备专用部分（0001–0004）**：面板几何、刷新率表、init/DSC 与背光芯片配置是 OPD2404 专属常量；移植到其他平板/手机需替换为对应设备的原厂显示参数。
 - **通用 GPU 修复（0005–0010）**：针对 `tb710gpu` KMD 的内存管理与调度/资源/逃逸路径问题（0010 对任何使用 Turnip WSI 的 SM8650/SM8550 平板都是必要项，只要其 KMD 同样未实现这些逃逸），理论上适用于同源代码派生（其他使用 `tb710gpu` 的 Snapdragon 8 Gen 3 WoA 设备），建议按补丁逐个评审。
 - **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。**内存频率/带宽未验证**。
+- **触控补丁（`patches/touch/`）**：`0001` 只改 `wdm_arm64.h` 的 `PsThreadType` 声明——任何用 clang/lld（LLVM 21）编译 `caihongtouch` 的人都会踩到“thunk 当指针”的开机 `0x1E`，建议先打；`0002` 是该驱动 INT 门控空闲忙等的通用修法（`gatedDense` 空转 → 600 轮无 INT 后 `DelayMs(1)`+单次采样，任何 INT 立即回密集采样），同源 caihongtouch 派生驱动可按需参考，阈值 `TOUCH_DENSE_IDLE_LIMIT` 可调；`.text` 8 字节对齐的坑见补丁内说明。
 - **WCN7850 Wi‑Fi（`tools/wcn7850_pcie_loader/`）**：loader 是 OPD2404 专属参数（TLMM pin tile `0x0F100000`、GPIO 94/95/96/16/17、电源轨在各机 cmd‑db 名、PHY/SM 表、SMMU SID/门铃地址）——移植到其他 SM8650 平板需换成该机 DT 参数，并**先核对 TLMM pin tile 基址**（写错会 SoC 硬锁 → `900E`）；`tb710wcn`/`qcwlanhmt8380` 是上游第三方驱动，按各自许可获取与签名。
 - **WCN7850 蓝牙（`docs/BLUETOOTH-WCN7850.md`）**：`tb710bt` 只是挂在 BthMini 之下的 BTHX lower filter，改动点为 BTHX 能力字段（`MaxAclTransferInSize=1025 / ScoSupport=2 / MaxScoChannels=1`，为过 `BthMini.sys` 26100.9444 的强校验）与 INF `AddService` flags=0；驱动源码未随本仓库发布。该文档 §3–§4 的「整盘 ACL 被洗成 Everyone:FC → AppContainer 0x80070005 → 所有 UWP/Toast/DevicesFlow 瘫痪」不是 OPD2404 专属问题：凡遇到「进程能起但内置 UWP 全部秒崩 + AppModel 0x80070057 + ShellExperienceHost 崩在 Windows.UI.Xaml」的 Windows 机器，都可以先 `icacls` 看一眼系统盘 ACL。
 
@@ -178,6 +193,7 @@ git am /path/to/patches/uefi/*.patch
 | `patches/gpu/` | AGPL-3.0-only（见 [`patches/gpu/LICENSE`](patches/gpu/LICENSE)） | 基于 [TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) `drivers/tb710gpu`（AGPL-3.0）的衍生补丁，必须遵循上游 AGPL-3.0 |
 | `patches/wifi/` | AGPL-3.0-only（见 [`patches/wifi/LICENSE`](patches/wifi/LICENSE)） | 基于 [TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) `drivers/tb710wcn`（AGPL-3.0）中断桥稳定性补丁，遵循上游 AGPL-3.0 |
 | `patches/uefi/` | BSD-2-Clause-Patent（见 [`patches/uefi/LICENSE`](patches/uefi/LICENSE)） | 基于 [caihong-UEFI](https://github.com/ABC9118/caihong-UEFI)（BSD-2-Clause-Patent）的衍生补丁 |
+| `patches/touch/` | BSD-2-Clause-Patent（见 [`patches/touch/LICENSE`](patches/touch/LICENSE)） | 基于 [caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) `scripts/stage3-drivers/touch`（BSD-2-Clause-Patent）的衍生补丁 |
 | `tools/wcn7850_pcie_loader/efi_min.h` | BSD-2-Clause-Patent | 由 EDK2 头文件（`UefiSpec.h` 等）自动生成 |
 
 本仓库仅包含补丁文本、原创源码与文档，按“现状”提供，不附带任何明示或暗示担保；使用风险自负。补丁所基于的上游代码版权归其各自作者所有，并遵循其各自许可证。第三方二进制（`adreno740_d3d11umd.dll`、`vulkan_freedreno.dll`、`qcwlanhmt8380`、`tb710wcn` 等）不在本仓库中，请按各自许可获取与使用。若您是相关代码作者并希望调整署名/内容，请提出 issue。
