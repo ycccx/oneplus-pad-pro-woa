@@ -24,7 +24,7 @@ typedef struct {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        printf("usage: adsp_ctl.exe status | run <0..11>\n");
+        printf("usage: adsp_ctl.exe status | run <0..16>\n");
         return 1;
     }
     HANDLE h = CreateFileW(L"\\\\.\\Tb710AdspPil", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);

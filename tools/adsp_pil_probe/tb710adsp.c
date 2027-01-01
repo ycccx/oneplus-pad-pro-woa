@@ -1,5 +1,14 @@
 /*
- * tb710adsp.sys v1.0.0.13 - OPD2404 (SM8650) ADSP PIL staged bring-up driver.
+ * tb710adsp.sys v1.0.0.15 - OPD2404 (SM8650) ADSP PIL + GLINK/GPR staged bring-up driver.
+ *
+ * v1.0.0.14 adds M2: GLINK transport on SMEM items 478/479/480 using the UniXNU QcomGlink
+ * state machine (stages 14-16). Stage 14 registers ONLY the passive PMIC_RTR_ADSP_APPS
+ * channel (waits for the ADSP's OPEN); stage 15 registers/opens adsp_apps (initiator) only
+ * after PMIC_RTR is up with remote intents; stage 16 sends the GPR pure query
+ * APM_CMD_GET_SPF_STATE on adsp_apps and records the firmware reply.
+ * v1.0.0.15: stage 9 zeroes the GLINK descriptor indices while the ADSP is halted (clean
+ * rings on reboot); stage 15 finishes a remote-initiated adsp_apps OPEN that arrived before
+ * the channel was registered (recorded rcid table in QcomGlink.c, RX-ring scan fallback).
  *
  * Design rules (learned from 05:1x M1 hard-hang):
  *  - PnP start NEVER touches ADSP hardware. All M1 actions run only via
@@ -18,6 +27,7 @@
 #include "winsheng_klog.h"
 #include "QcomScm.h"
 #include "QcomRpmh.h"
+#include "QcomGlink.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -48,6 +58,7 @@ DLLIMPORT BOOLEAN NTAPI IoForwardIrpSynchronously(PDEVICE_OBJECT DeviceObject, P
 #define IPCC_SEND_OFF           0x000CU
 #define IPCC_ID_AOP_QMP         0x00000000U  /* client 0 (AOP), signal 0 (QMP) */
 #define IPCC_ID_ADSP_SMP2P      0x00030002U  /* client 3 (ADSP), signal 2 (SMP2P) */
+#define IPCC_ID_ADSP_GLINK      0x00030000U  /* client 3 (ADSP), signal 0 (GLINK) */
 #define PA_QMP_BASE             0x0C300000ULL
 #define SZ_QMP                  0x00000400U
 #define QMP_MAGIC               0x4D41494CU
@@ -87,6 +98,45 @@ static volatile LONG g_Busy = 0;
 static PVOID  g_MetaDtbVa = NULL;   static uint32_t g_MetaDtbSz = 0;   static uint32_t g_MetaDtbBytes = 0;
 static PVOID  g_MetaAdspVa = NULL;  static uint32_t g_MetaAdspSz = 0;  static uint32_t g_MetaAdspBytes = 0;
 static int64_t  g_LastScmX0 = 0; static uint64_t g_LastScmX1 = 0;
+
+/* ---- M2: GLINK (+GPR) state, persistent across IOCTL stage calls ---- */
+#define GLINK_PMIC_INTENT_SIZE    512U
+#define GLINK_PMIC_INTENT_COUNT   8U
+#define GLINK_ADSP_INTENT_SIZE    4096U
+#define GLINK_ADSP_INTENT_COUNT   8U
+#define GPR_HDR_LEN               24U
+#define GPR_APM_CMD_GET_SPF_STATE      0x01001021U
+#define GPR_APM_CMD_RSP_GET_SPF_STATE  0x02001007U
+#define GPR_IBASIC_RSP_RESULT          0x02001005U
+#define GPR_APM_PORT              1U
+#define GPR_APPS_SRC_PORT         0x2000U
+#define GPR_FIRST_TOKEN           0x77U
+#define GPR_RX_RECS               4U
+
+static QcomGlink g_Glink;
+static QcomGlinkChannel *g_GlinkPmic = NULL;
+static QcomGlinkChannel *g_GlinkAdsp = NULL;
+static volatile uint8_t *g_GlinkSmem = NULL;
+static uint32_t g_GlinkInited = 0;
+static uint8_t g_PmicIntentBuf[GLINK_PMIC_INTENT_SIZE * GLINK_PMIC_INTENT_COUNT];
+static uint8_t g_AdspIntentBuf[GLINK_ADSP_INTENT_SIZE * GLINK_ADSP_INTENT_COUNT];
+
+typedef struct {
+    uint32_t len, opcode, token;
+    uint32_t w[8];
+} GPR_RX_REC;
+static GPR_RX_REC g_GprRx[GPR_RX_RECS];
+static uint32_t g_GprRxCount = 0;
+static uint32_t g_GprRspValid = 0;
+static uint32_t g_GprRspOpcode = 0;
+static uint32_t g_GprRspToken = 0;
+static uint32_t g_GprRspLen = 0;
+static uint32_t g_GprRspW[8] = {0};
+static uint32_t g_PmicRxCount = 0;
+static uint32_t g_GprPending = 0;
+static uint32_t g_GprNextToken = GPR_FIRST_TOKEN;
+static uint32_t g_GprSentToken = 0;
+static void glink_free_host(void);
 
 typedef struct _ADSP_EXT {
     PDEVICE_OBJECT fdo;
@@ -1064,6 +1114,7 @@ static void log_crash_text(void) {
 }
 
 static void free_metas(void) {
+    glink_free_host();
     if (g_MetaDtbVa) { MmFreeContiguousMemorySpecifyCache(g_MetaDtbVa, g_MetaDtbSz, MmCached); g_MetaDtbVa = NULL; g_MetaDtbSz = 0; }
     if (g_MetaAdspVa) { MmFreeContiguousMemorySpecifyCache(g_MetaAdspVa, g_MetaAdspSz, MmCached); g_MetaAdspVa = NULL; g_MetaAdspSz = 0; }
 }
@@ -1153,6 +1204,336 @@ static int stage13_glink_smem_inspect(void) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* M2: GLINK transport (UniXNU QcomGlink.c state machine) + GPR query  */
+/* ------------------------------------------------------------------ */
+static void put32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void glink_kick_cb(void *ctx) {
+    (void)ctx;
+    kick_ipcc(IPCC_ID_ADSP_GLINK);
+}
+
+static void glink_state_cb(void *ctx, QcomGlinkChannel *c, int up) {
+    (void)ctx;
+    klog_str(&g_Log, "glink state ");
+    klog_str(&g_Log, c ? c->name : "?");
+    klog_str(&g_Log, up ? " UP" : " DOWN");
+    if (c) {
+        klog_str(&g_Log, " lcid="); klog_u32(&g_Log, c->lcid);
+        klog_str(&g_Log, " rcid="); klog_u32(&g_Log, c->rcid);
+    }
+    klog_nl(&g_Log);
+}
+
+/* Receive callback: non-blocking only. Copies/records into static memory; NEVER sleeps or does I/O. */
+static void glink_receive_cb(void *ctx, QcomGlinkChannel *c, const uint8_t *data, uint32_t length) {
+    (void)ctx;
+    if (!c || !data) return;
+    if (c == g_GlinkPmic) {
+        g_PmicRxCount++;
+        return;
+    }
+    if (c != g_GlinkAdsp) return;
+    GPR_RX_REC rec;
+    rec.len = length; rec.opcode = 0; rec.token = 0;
+    for (uint32_t i = 0; i < 8U; i++) rec.w[i] = 0;
+    if (length >= GPR_HDR_LEN) {
+        rec.token = le32(data + 16U);
+        rec.opcode = le32(data + 20U);
+        uint32_t plen = length - GPR_HDR_LEN;
+        for (uint32_t i = 0; i < 8U; i++)
+            if ((i + 1U) * 4U <= plen) rec.w[i] = le32(data + GPR_HDR_LEN + i * 4U);
+    }
+    uint32_t idx = g_GprRxCount++;
+    if (idx < GPR_RX_RECS) g_GprRx[idx] = rec;
+    if (rec.opcode == GPR_APM_CMD_RSP_GET_SPF_STATE || rec.opcode == GPR_IBASIC_RSP_RESULT) {
+        g_GprRspValid = 1U;
+        g_GprRspOpcode = rec.opcode;
+        g_GprRspToken = rec.token;
+        g_GprRspLen = rec.len;
+        for (uint32_t i = 0; i < 8U; i++) g_GprRspW[i] = rec.w[i];
+    }
+}
+
+static uint32_t glink_remote_intent_count(QcomGlinkChannel *c) {
+    uint32_t n = 0;
+    if (c) for (uint32_t k = 0; k < QCOM_GLINK_MAX_REMOTE_INTENTS; k++) if (c->remote[k].valid) n++;
+    return n;
+}
+
+static void glink_log_state(const char *tag) {
+    klog_str(&g_Log, tag);
+    klog_str(&g_Log, " ver="); klog_u32(&g_Log, g_Glink.version_sent);
+    klog_char(&g_Log, '/'); klog_u32(&g_Log, g_Glink.version_agreed);
+    klog_str(&g_Log, " brk="); klog_u32(&g_Log, g_Glink.broken);
+    klog_str(&g_Log, " rxmsg="); klog_u32(&g_Log, g_Glink.rx_messages);
+    klog_str(&g_Log, " txmsg="); klog_u32(&g_Log, g_Glink.tx_messages);
+    klog_str(&g_Log, " rxdata="); klog_u32(&g_Log, g_Glink.rx_data);
+    klog_str(&g_Log, " unk="); klog_u32(&g_Log, g_Glink.unknown_opens);
+    klog_str(&g_Log, " drop="); klog_u32(&g_Log, g_Glink.dropped);
+    klog_nl(&g_Log);
+    klog_str(&g_Log, tag);
+    klog_str(&g_Log, " fifo d0="); klog_hex32(&g_Log, *g_Glink.tx.tail);
+    klog_str(&g_Log, " d1="); klog_hex32(&g_Log, *g_Glink.tx.head);
+    klog_str(&g_Log, " d2="); klog_hex32(&g_Log, *g_Glink.rx.tail);
+    klog_str(&g_Log, " d3="); klog_hex32(&g_Log, *g_Glink.rx.head);
+    klog_str(&g_Log, " feats="); klog_hex32(&g_Log, g_Glink.features);
+    klog_str(&g_Log, " nextlcid="); klog_u32(&g_Log, g_Glink.next_lcid);
+    klog_nl(&g_Log);
+    if (g_Glink.unknown_names[0]) {
+        klog_str(&g_Log, tag); klog_str(&g_Log, " unknown=["); klog_str(&g_Log, g_Glink.unknown_names);
+        klog_str(&g_Log, "] last="); klog_str(&g_Log, g_Glink.last_unknown); klog_nl(&g_Log);
+    }
+    if (g_GlinkPmic) {
+        QcomGlinkChannel *c = g_GlinkPmic;
+        klog_str(&g_Log, tag); klog_str(&g_Log, " pmic sent="); klog_u32(&g_Log, c->open_sent);
+        klog_str(&g_Log, " ack="); klog_u32(&g_Log, c->open_acked);
+        klog_str(&g_Log, " rem="); klog_u32(&g_Log, c->remote_open);
+        klog_str(&g_Log, " up="); klog_u32(&g_Log, c->up);
+        klog_str(&g_Log, " lcid="); klog_u32(&g_Log, c->lcid);
+        klog_str(&g_Log, " rcid="); klog_u32(&g_Log, c->rcid);
+        klog_str(&g_Log, " rint="); klog_u32(&g_Log, glink_remote_intent_count(c));
+        klog_str(&g_Log, " prx="); klog_u32(&g_Log, g_PmicRxCount);
+        klog_nl(&g_Log);
+    }
+    if (g_GlinkAdsp) {
+        QcomGlinkChannel *c = g_GlinkAdsp;
+        klog_str(&g_Log, tag); klog_str(&g_Log, " adsp sent="); klog_u32(&g_Log, c->open_sent);
+        klog_str(&g_Log, " ack="); klog_u32(&g_Log, c->open_acked);
+        klog_str(&g_Log, " rem="); klog_u32(&g_Log, c->remote_open);
+        klog_str(&g_Log, " up="); klog_u32(&g_Log, c->up);
+        klog_str(&g_Log, " lcid="); klog_u32(&g_Log, c->lcid);
+        klog_str(&g_Log, " rcid="); klog_u32(&g_Log, c->rcid);
+        klog_str(&g_Log, " rint="); klog_u32(&g_Log, glink_remote_intent_count(c));
+        klog_str(&g_Log, " grx="); klog_u32(&g_Log, g_GprRxCount);
+        klog_str(&g_Log, " pend="); klog_u32(&g_Log, g_GprPending);
+        klog_nl(&g_Log);
+    }
+}
+
+static void glink_free_host(void) {
+    g_GlinkInited = 0;
+    g_GlinkPmic = NULL;
+    g_GlinkAdsp = NULL;
+    g_GprRxCount = 0; g_GprRspValid = 0; g_GprRspOpcode = 0; g_GprRspToken = 0; g_GprRspLen = 0;
+    g_PmicRxCount = 0; g_GprPending = 0; g_GprNextToken = GPR_FIRST_TOKEN; g_GprSentToken = 0;
+    for (uint32_t i = 0; i < 8U; i++) g_GprRspW[i] = 0;
+    for (uint32_t i = 0; i < GPR_RX_RECS; i++) { g_GprRx[i].len = 0; g_GprRx[i].opcode = 0; g_GprRx[i].token = 0; for (uint32_t k = 0; k < 8U; k++) g_GprRx[i].w[k] = 0; }
+    if (g_GlinkSmem) { MmUnmapIoSpace((PVOID)g_GlinkSmem, SZ_SMEM); g_GlinkSmem = NULL; }
+    for (uint32_t i = 0; i < sizeof(g_Glink); i++) ((uint8_t *)&g_Glink)[i] = 0;
+}
+
+/* Stage 14: GLINK init (items 478/479/480) + register ONLY the passive PMIC_RTR_ADSP_APPS channel. */
+static int stage14_glink_pmic(void) {
+    if (!g_GlinkInited) {
+        if (!g_GlinkSmem) {
+            g_GlinkSmem = map_io(PA_SMEM_BASE, SZ_SMEM);
+            if (!g_GlinkSmem) return -1410;
+        }
+        volatile uint8_t *smem = g_GlinkSmem;
+        uint32_t poff = 0, psz = 0, cl = 8;
+        if (!smem_part_find(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, &poff, &psz, &cl)) return -1411;
+        /* ADSP-alive check: SMP2P item 443 "slave-kernel" has kReady (0x2). */
+        uint32_t iOff = 0, iSz = 0;
+        if (!smem_find_in_part(smem, poff, psz, cl, SMEM_SMP2P_IN, &iOff, &iSz)) return -1412;
+        int svIdx = smp2p_find_named(smem, iOff, iSz, "slave-kernel");
+        if (svIdx < 0) return -1413;
+        uint32_t sv = rd32(smem, iOff + 20U + (uint32_t)svIdx * 20U + 16U);
+        if (!(sv & 0x2U)) return -1414;
+        uint32_t dOff = 0, dSz = 0, tOff = 0, tSz = 0, rOff = 0, rSz = 0;
+        if (!smem_find_in_part(smem, poff, psz, cl, SMEM_GLINK_DESC, &dOff, &dSz) || dSz < 16U) return -1415;
+        if (!smem_find_in_part(smem, poff, psz, cl, SMEM_GLINK_FIFO_0, &tOff, &tSz) || tSz < 1024U) return -1416;
+        if (!smem_find_in_part(smem, poff, psz, cl, SMEM_GLINK_FIFO_1, &rOff, &rSz) || rSz < 1024U) return -1417;
+        klog_str(&g_Log, "s14 init sv="); klog_hex32(&g_Log, sv);
+        klog_str(&g_Log, " desc="); klog_hex32(&g_Log, dOff);
+        klog_str(&g_Log, " tx="); klog_hex32(&g_Log, tOff); klog_str(&g_Log, "/"); klog_hex32(&g_Log, tSz);
+        klog_str(&g_Log, " rx="); klog_hex32(&g_Log, rOff); klog_str(&g_Log, "/"); klog_hex32(&g_Log, rSz);
+        klog_nl(&g_Log);
+        klog_str(&g_Log, "s14 pre d0..3=");
+        for (uint32_t i = 0; i < 4U; i++) { klog_hex32(&g_Log, rd32(smem, dOff + i * 4U)); klog_char(&g_Log, ' '); }
+        klog_nl(&g_Log);
+        QcomGlinkFifo tx, rx;
+        tx.tail = (volatile uint32_t *)(smem + dOff + 0U);
+        tx.head = (volatile uint32_t *)(smem + dOff + 4U);
+        tx.data = smem + tOff; tx.length = tSz;
+        rx.tail = (volatile uint32_t *)(smem + dOff + 8U);
+        rx.head = (volatile uint32_t *)(smem + dOff + 12U);
+        rx.data = smem + rOff; rx.length = rSz;
+        g_GprRxCount = 0; g_GprRspValid = 0; g_GprPending = 0; g_PmicRxCount = 0;
+        g_GprNextToken = GPR_FIRST_TOKEN; g_GprSentToken = 0;
+        qcom_glink_init(&g_Glink, tx, rx, glink_kick_cb, NULL);
+        QcomGlinkClient client;
+        client.state = glink_state_cb;
+        client.receive = glink_receive_cb;
+        g_GlinkPmic = qcom_glink_channel(&g_Glink, "PMIC_RTR_ADSP_APPS",
+                                         GLINK_PMIC_INTENT_SIZE, GLINK_PMIC_INTENT_COUNT,
+                                         g_PmicIntentBuf, &client, NULL, 0);
+        if (!g_GlinkPmic) return -1418;
+        g_GlinkInited = 1;
+        ckpt("s14_glink_inited", g_GlinkPmic->lcid, dOff);
+    }
+    uint32_t waits = 0, spins = 0, handled = 0;
+    int pollErr = 0;
+    while (waits < 800U && spins < 20000U) {
+        int n = qcom_glink_poll(&g_Glink);
+        if (n < 0) { pollErr = n; break; }
+        if (n > 0) { handled += (uint32_t)n; spins++; }
+        if (g_GlinkPmic->up && glink_remote_intent_count(g_GlinkPmic) > 0U) break;
+        if (n == 0) { sleep_ms(5U); waits++; }
+    }
+    klog_str(&g_Log, "s14 pump waits="); klog_u32(&g_Log, waits);
+    klog_str(&g_Log, " handled="); klog_u32(&g_Log, handled);
+    klog_str(&g_Log, " err="); klog_i32(&g_Log, pollErr);
+    klog_nl(&g_Log);
+    glink_log_state("s14");
+    klog_flush(&g_Log, g_LogPath);
+    if (pollErr) return -1421;
+    if (!g_GlinkPmic->up) return -1422;
+    if (glink_remote_intent_count(g_GlinkPmic) == 0U) return -1423;
+    return 0;
+}
+
+/* Stage 15: only after PMIC_RTR is READY, register and actively open adsp_apps (initiator=1). */
+static uint32_t glink_rx_byte_at(uint32_t off) {
+    if (!g_Glink.rx.data || off >= g_Glink.rx.length) return 0U;
+    return ((const volatile uint8_t *)g_Glink.rx.data)[off];
+}
+
+/* Scan the RX FIFO ring bytes already consumed for an OPEN frame naming `name`; returns its rcid. */
+static uint32_t glink_scan_rx_open(const char *name) {
+    if (!g_Glink.rx.data) return 0U;
+    uint32_t nlen = 0;
+    while (name[nlen] && nlen < QCOM_GLINK_NAME - 1U) nlen++;
+    if (!nlen) return 0U;
+    uint32_t lim = g_Glink.rx.length;
+    for (uint32_t o = 0; o + 8U + nlen + 1U <= lim; o += 4U) {
+        if (glink_rx_byte_at(o) != 0x02U || glink_rx_byte_at(o + 1U) != 0x00U) continue;  /* cmd = OPEN */
+        uint32_t n = glink_rx_byte_at(o + 4U) | (glink_rx_byte_at(o + 5U) << 8);
+        if (n != nlen && n != nlen + 1U) continue;
+        uint32_t same = 1;
+        for (uint32_t k = 0; k < nlen; k++) if (glink_rx_byte_at(o + 8U + k) != (uint8_t)name[k]) { same = 0; break; }
+        if (!same) continue;
+        uint32_t rcid = glink_rx_byte_at(o + 2U) | (glink_rx_byte_at(o + 3U) << 8);
+        if (rcid != 0U) return rcid;
+    }
+    return 0U;
+}
+
+static int stage15_glink_adsp_apps(void) {
+    if (!g_GlinkInited || !g_GlinkPmic) return -1500;
+    if (!g_GlinkPmic->up) return -1501;
+    if (glink_remote_intent_count(g_GlinkPmic) == 0U) return -1502;
+    if (!g_GlinkAdsp) {
+        QcomGlinkClient client;
+        client.state = glink_state_cb;
+        client.receive = glink_receive_cb;
+        g_GlinkAdsp = qcom_glink_channel(&g_Glink, "adsp_apps",
+                                         GLINK_ADSP_INTENT_SIZE, GLINK_ADSP_INTENT_COUNT,
+                                         g_AdspIntentBuf, &client, NULL, 1);
+        if (!g_GlinkAdsp) return -1503;
+        ckpt("s15_adsp_channel_reg", g_GlinkAdsp->lcid, 0);
+    }
+    if (!g_GlinkAdsp->remote_open) {
+        /* The ADSP already announced its adsp_apps side right after boot (it was recorded while
+           only PMIC was registered, or is still in the RX ring). Finish that remote-initiated
+           open now that PMIC is READY. */
+        uint32_t rcid = qcom_glink_unknown_rcid(&g_Glink, "adsp_apps");
+        const char *src = "table";
+        if (rcid == 0U) { rcid = glink_scan_rx_open("adsp_apps"); src = "scan"; }
+        if (rcid != 0U) {
+            int ar = qcom_glink_ack_late_open(&g_Glink, g_GlinkAdsp, rcid);
+            klog_str(&g_Log, "s15 late ack adsp_apps rcid="); klog_u32(&g_Log, rcid);
+            klog_str(&g_Log, " src="); klog_str(&g_Log, src);
+            klog_str(&g_Log, " rc="); klog_i32(&g_Log, ar); klog_nl(&g_Log);
+        }
+    }
+    uint32_t waits = 0, spins = 0, handled = 0;
+    int pollErr = 0;
+    while (waits < 800U && spins < 20000U) {
+        int n = qcom_glink_poll(&g_Glink);
+        if (n < 0) { pollErr = n; break; }
+        if (n > 0) { handled += (uint32_t)n; spins++; }
+        if (g_GlinkAdsp->up) break;
+        if (n == 0) { sleep_ms(5U); waits++; }
+    }
+    klog_str(&g_Log, "s15 pump waits="); klog_u32(&g_Log, waits);
+    klog_str(&g_Log, " handled="); klog_u32(&g_Log, handled);
+    klog_str(&g_Log, " err="); klog_i32(&g_Log, pollErr);
+    klog_nl(&g_Log);
+    glink_log_state("s15");
+    klog_flush(&g_Log, g_LogPath);
+    if (pollErr) return -1521;
+    return g_GlinkAdsp->up ? 0 : -1522;
+}
+
+/* Stage 16: GPR pure query APM_CMD_GET_SPF_STATE on adsp_apps; wait for the firmware reply. */
+static int stage16_gpr_get_spf_state(void) {
+    if (!g_GlinkInited || !g_GlinkAdsp) return -1600;
+    if (!g_GlinkAdsp->up) return -1601;
+    uint32_t waits = 0, spins = 0, handled = 0, sent = 0;
+    int pollErr = 0;
+    while (waits < 600U && spins < 20000U) {
+        int n = qcom_glink_poll(&g_Glink);
+        if (n < 0) { pollErr = n; break; }
+        if (n > 0) { handled += (uint32_t)n; spins++; }
+        if (g_GprRspValid) break;
+        if (!g_GprPending) {
+            uint8_t pkt[GPR_HDR_LEN];
+            for (uint32_t i = 0; i < GPR_HDR_LEN; i++) pkt[i] = 0;
+            put32le(pkt + 0, (6U << 4) | (((uint32_t)GPR_HDR_LEN & 0xFFFFFFU) << 8));
+            pkt[4] = 2U;  /* dest_domain = ADSP */
+            pkt[5] = 3U;  /* src_domain  = APPS */
+            put32le(pkt + 8, GPR_APPS_SRC_PORT);
+            put32le(pkt + 12, GPR_APM_PORT);
+            uint32_t tok = g_GprNextToken++;
+            put32le(pkt + 16, tok);
+            put32le(pkt + 20, GPR_APM_CMD_GET_SPF_STATE);
+            int sr = qcom_glink_send(&g_Glink, g_GlinkAdsp, pkt, GPR_HDR_LEN);
+            if (sr == QcomGlinkOk) {
+                g_GprPending = 1U; g_GprSentToken = tok; sent++;
+                klog_str(&g_Log, "s16 GPR sent tok="); klog_hex32(&g_Log, tok); klog_nl(&g_Log);
+            } else if (sr != QcomGlinkAgain) {
+                klog_str(&g_Log, "s16 send fail rc="); klog_i32(&g_Log, sr); klog_nl(&g_Log);
+            }
+        }
+        if (g_GprRspValid) break;
+        if (n == 0) { sleep_ms(5U); waits++; }
+    }
+    klog_str(&g_Log, "s16 pump waits="); klog_u32(&g_Log, waits);
+    klog_str(&g_Log, " handled="); klog_u32(&g_Log, handled);
+    klog_str(&g_Log, " sent="); klog_u32(&g_Log, sent);
+    klog_str(&g_Log, " err="); klog_i32(&g_Log, pollErr);
+    klog_nl(&g_Log);
+    uint32_t nrec = g_GprRxCount < GPR_RX_RECS ? g_GprRxCount : GPR_RX_RECS;
+    for (uint32_t i = 0; i < nrec; i++) {
+        GPR_RX_REC *r = &g_GprRx[i];
+        klog_str(&g_Log, "s16 rx["); klog_u32(&g_Log, i);
+        klog_str(&g_Log, "] len="); klog_u32(&g_Log, r->len);
+        klog_str(&g_Log, " tok="); klog_hex32(&g_Log, r->token);
+        klog_str(&g_Log, " op="); klog_hex32(&g_Log, r->opcode);
+        klog_str(&g_Log, " w=");
+        for (uint32_t k = 0; k < 8U; k++) { klog_hex32(&g_Log, r->w[k]); klog_char(&g_Log, ' '); }
+        klog_nl(&g_Log);
+    }
+    if (g_GprRspValid) {
+        klog_str(&g_Log, "s16 rsp op="); klog_hex32(&g_Log, g_GprRspOpcode);
+        klog_str(&g_Log, " tok="); klog_hex32(&g_Log, g_GprRspToken);
+        klog_str(&g_Log, " senttok="); klog_hex32(&g_Log, g_GprSentToken);
+        klog_str(&g_Log, " len="); klog_u32(&g_Log, g_GprRspLen);
+        klog_str(&g_Log, " state/status="); klog_hex32(&g_Log, g_GprRspW[0]);
+        klog_nl(&g_Log);
+    }
+    glink_log_state("s16");
+    klog_flush(&g_Log, g_LogPath);
+    g_GprPending = 0U;
+    if (pollErr) return -1621;
+    if (!g_GprRspValid) return -1622;
+    return 0;
+}
+
 static int run_stage(uint32_t stage, ADSP_STAGE_OUT *out) {
     g_CurStage = stage;
     g_LastScmX0 = 0; g_LastScmX1 = 0;
@@ -1232,6 +1613,24 @@ static int run_stage(uint32_t stage, ADSP_STAGE_OUT *out) {
 
     case 9: { /* PAS 1 adsp AUTH_AND_RESET (boot ADSP!) */
         if (!(g_DoneMask & (1U << 8))) { rc = -9008; break; }
+        /* DSP is halted here: zero the GLINK SMEM descriptor indices (d0..d3) so both sides
+           restart the rings from 0 (same intent as UniXNU startGlink(false) before AUTH). */
+        {
+            volatile uint8_t *smem = map_io(PA_SMEM_BASE, SZ_SMEM);
+            if (smem) {
+                uint32_t dOff = 0, dSz = 0;
+                if (smem_find_item(smem, SMEM_HOST_APPS, SMEM_HOST_ADSP, SMEM_GLINK_DESC, &dOff, &dSz) && dSz >= 16U) {
+                    klog_str(&g_Log, "s9 glink desc pre=");
+                    for (uint32_t i = 0; i < 4U; i++) { klog_hex32(&g_Log, rd32(smem, dOff + i * 4U)); klog_char(&g_Log, ' '); }
+                    klog_nl(&g_Log);
+                    for (uint32_t i = 0; i < 4U; i++) wr32(smem, dOff + i * 4U, 0U);
+                    dmb_sy();
+                    ckpt("s9_glink_idx_zeroed", dOff, 0);
+                }
+                MmUnmapIoSpace((PVOID)smem, SZ_SMEM);
+            }
+        }
+        glink_free_host();  /* drop any previous M2 host state (driver-instance local) */
         ckpt("auth1_smc_before", PAS_ID_ADSP, 0);
         SCM_RET r = scm_pil(QCOM_SCM_PAS_AUTH_AND_RESET, 1, PAS_ID_ADSP, 0, 0, 0, qcom_scm_args(1, 0, 0, 0));
         g_LastScmX0 = r.x0; g_LastScmX1 = r.x1;
@@ -1263,6 +1662,21 @@ static int run_stage(uint32_t stage, ADSP_STAGE_OUT *out) {
 
     case 13: /* pure read-only SMEM GLINK item/descriptor inspection */
         rc = stage13_glink_smem_inspect();
+        break;
+
+    case 14: /* M2: GLINK init + register ONLY passive PMIC_RTR_ADSP_APPS */
+        rc = stage14_glink_pmic();
+        if (rc == 0) { g_DoneMask |= (1U << 14); extra0 = 1U; extra1 = g_GlinkPmic ? g_GlinkPmic->rcid : 0U; }
+        break;
+
+    case 15: /* M2: after PMIC READY, register + open adsp_apps (initiator=1) */
+        rc = stage15_glink_adsp_apps();
+        if (rc == 0) { g_DoneMask |= (1U << 15); extra0 = 1U; extra1 = g_GlinkAdsp ? g_GlinkAdsp->rcid : 0U; }
+        break;
+
+    case 16: /* M2: GPR pure query APM_CMD_GET_SPF_STATE (no port/amp config) */
+        rc = stage16_gpr_get_spf_state();
+        if (rc == 0) { g_DoneMask |= (1U << 16); extra0 = g_GprRspOpcode; extra1 = g_GprRspW[0]; }
         break;
 
     default:
@@ -1351,7 +1765,7 @@ static NTSTATUS AdspPnp(PDEVICE_OBJECT Dev, PIRP Irp) {
                 e->started = TRUE;
                 /* NEVER auto-run M1 on PnP start. Only log and flush. */
                 klog_reset(&g_Log);
-                klog_str(&g_Log, "TB710ADSP v1.0.0.13 staged driver started (idle; IOCTL stages only)\r\n");
+                klog_str(&g_Log, "TB710ADSP v1.0.0.15 staged driver started (idle; IOCTL stages only)\r\n");
                 klog_flush(&g_Log, g_LogPath);
             }
         }

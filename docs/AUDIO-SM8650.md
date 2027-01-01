@@ -1,6 +1,6 @@
 # 音频可行性评估（SM8650 / OPD2404，2027-01-01）
 
-> 状态：**M0 采集完成，M1 ADSP PIL 硬件启动已在 Windows 真机打通（固件报告 READY）**；GLINK/GPR 与扬声器出声尚未实现。本文不含任何“已出声”结论。
+> 状态：**M0 采集完成；ADSP PIL 冷启动（M1）与 GLINK 通道 + GPR 控制查询（M2）已在 Windows 真机打通**（`PMIC_RTR_ADSP_APPS` READY → `adsp_apps` OPEN → `APM_CMD_GET_SPF_STATE` 固件应答 SPF ONLINE）；扬声器出声与 PortCls 端点尚未实现。本文不含任何“已出声”结论。
 
 ## 1. 本机硬件事实（来自 OPD2404 原厂设备树，只读解析）
 
@@ -26,13 +26,14 @@
 - **路线 A（优先验证）**：Windows 驱动里调用 SCM/PAS 自己加载并启动 ADSP（参考公开的 SM8550 WoA 实现：`s23-windows-11` 的 `BootAdspFresh` / `SharkyWoA/QcomAudio` 的 ADSP PIL 代码）。优点：不改 UEFI、不刷写、失败只是驱动加载失败；与现有 ROOT\ 软节点驱动模式一致。未知：Windows 内核态调用 SCM 的通道是否通用、本机 TZ 是否放行（固件必须用本机 Android 自带的厂商签名 `adsp.mbn` / `adsp_dtb.mbn`）。
 - **路线 B（兜底）**：在 caihong UEFI 里补 PIL（照 TB710FU：`PILDxe` + `uefipil.cfg` 的 `FULL_ADSP`/`FULL_ADSP_DTB` + 时钟投票）。优点：已被 TB710FU 验证。缺点：涉及 Qualcomm 厂商二进制（不符合 caihong 上游「不含厂商二进制」的政策，只能本地/私有构建）且每次验证要重启 RAM-boot。
 
-## 4. 实施里程碑（M0 已完成，M1 ADSP 启动已完成，GLINK/出声进行中）
+## 4. 实施里程碑（M0 已完成，M1 ADSP 启动已完成，GLINK/GPR 控制通道已完成，最小出声进行中）
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
 | M0 | Android 侧只读采集：ADSP 固件文件（`/vendor/firmware` 等）、AW882xx ACF/校准、功放芯片型号与在线数量、TDM/slot 配置、APPS-SMMU audio SID | 文件清单 + 日志归档 |
-| M1 | 拉起 ADSP + GLINK/GPR 通道（移植 tb710batt 的 `\Device\TB710ADSP` IOCTL），`GET_SPF_STATE` 返回 0 | 驱动日志 `GlinkReady=1`、APM 应答 |
-| M2 | 最小出声：AudioReach graph（WR_SHARED_MEM_EP→PCM_DEC→PCM_CNV→TDM_SINK）+ PRM 时钟 + I²S1 引脚 + 双 I²C 写 AW882xx，播 1 kHz | 扬声器实际出声 |
+| M1a | 拉起 ADSP（PIL 冷启动：`PAS_INIT_IMAGE` + `PAS_MEM_SETUP` + `AUTH_AND_RESET`，SMP2P/QMP/RPMh） | 固件 `slave-kernel=0x6`（kReady\|kHandover）— ✅ 已通过（§4.2） |
+| M1b | GLINK 通道（先被动 `PMIC_RTR_ADSP_APPS` READY，再 `adsp_apps` OPEN）+ GPR 纯查询 `APM_CMD_GET_SPF_STATE` | PMIC READY、adsp_apps OPEN、固件应答 SPF state=1 ONLINE — ✅ 已通过（§4.3） |
+| M2 | 最小出声：AudioReach graph（WR_SHARED_MEM_EP→PCM_DEC→PCM_CNV→TDM_SINK）+ PRM 时钟 + I²S1 引脚 + 双 I²C 写 AW882xx，播 1 kHz | 扬声器实际出声 — 进行中 |
 | M3 | PortCls WaveRT 端点（系统默认设备、音量/静音） | 设置→声音可见并可播放 |
 | M4（可选） | WCD939x 麦克风 / 耳机（SoundWire） | 录音/耳机验证 |
 
@@ -52,7 +53,19 @@
 - **QMP/RPMh/SMP2P 实测细节**：AOSS QMP 位于 `0x0C300000`（magic `0x4D41494C`），邮箱 `DOWN` 状态值为 `0xFFFF0000`（不是 0）、`UP` 为 `0x0000FFFF`（Linux `qcom_aoss.c` 定义）；握手完成后 `load_state adsp on` 约 5 ms 被 AOP 取走。RPMh 在 RSC `drv@2`（`0x17A20000`，TCS 偏移 `0xD00`、stride `0x2A0`）的 **TCS1** 投票，`level_index(0x180)` 对应 `lcx` 索引 7、`lmx` 索引 4，`xo` 数据值为 3，投票后 TCS1 done 位正常置位。
 - **踩坑：SMEM 跨分区 XPU 保护导致 `0x124` 蓝屏**：排查阶段 `status` 曾连续触发 `0x124 (0x11)`（WHEA / ARM64 SError）重启，最终用逐步写盘检查点锁定为遍历全部 SMEM 分区查 item 423 时读取了其它子系统的 XPU 保护私有分区。改为只查 APPS↔ADSP 和 GLOBAL（`0xFFFE`）后彻底解决。另外 SMEM item 423 中的历史崩溃字符串在热重启后不会自动清零，不能仅凭非空文本判断本次启动失败。
 - **复现源码与说明**：见 [`tools/adsp_pil_probe/`](../tools/adsp_pil_probe/)。
-- **当前边界与下一步**：ADSP 报告 `kHandover`（请求主机接管/服务其通道），必须在就绪后**立即接管 GLINK**，不宜长期无人服务地空转（本次在 ADSP 运行后未接通 GLINK 并静置数分钟，随后遇到 Wi-Fi 网络消失/掉线现象，因果关系仍在排查）。下一阶段严格按同 SoC 已验证顺序做 GLINK：先被动响应 `PMIC_RTR_ADSP_APPS`（对端 `OPEN` 后再发本地 `OPEN`，不主动先发）并等其达到 READY，再主动 `OPEN adsp_apps`（严禁向半开通道发 `SIGNALS`），随后发纯查询 GPR `APM_CMD_GET_SPF_STATE`（不触碰功放）。
+- **当前边界与下一步**：ADSP 报告 `kHandover`（请求主机接管/服务其通道），必须在就绪后**立即接管 GLINK**，不宜长期无人服务地空转。（2027-01-01 晚更新：当天 17:19 的 Wi-Fi 掉卡已查明为网卡固件发送卡死触发 PLDR 自救、原版中断桥在复位窗口强行重开 MSI 导致驱动卸载，与 ADSP/GLINK 无关，见 [`docs/WIFI-WCN7850.md`](WIFI-WCN7850.md) 的 `tb710wcn` 补丁。GLINK 通道随后已按规则在真机接通，见 §4.3。）
+
+## 4.3 GLINK 通道与 GPR 控制查询实机验证（2027-01-01 晚，驱动 v1.0.0.15）
+
+- **结果**：在全新 RAM boot 的 Windows 上先按 stage 1–10 冷启 ADSP（`slave-kernel=0x6`），再依次执行：
+  - stage 14：GLINK 初始化（SMEM 478 描述符 d[1]/d[0]/d[3]/d[2] 指向 FIFO 479/480；`QcomGlink` 状态机）并**只注册被动通道 `PMIC_RTR_ADSP_APPS`**（initiator=0）→ 日志 `glink state PMIC_RTR_ADSP_APPS UP lcid=1 rcid=8`，`sent=1 ack=1 rem=1 up=1 rint=6`（收到 6 个 remote intents），`ver=1/1`。
+  - stage 15：确认 PMIC READY（up 且 remote intents>0）后才注册 `adsp_apps`（initiator=1）→ 日志 `late ack adsp_apps rcid=6` → `glink state adsp_apps UP lcid=2 rcid=6`，`rint=48`。
+  - stage 16：在 `adsp_apps` 上发 GPR 纯查询 `APM_CMD_GET_SPF_STATE`（`opcode=0x01001021`，24 B 头，`src_port=0x2000`，`dest_port=1`，`token=0x77`）→ 固件回 `len=28 tok=0x77 op=0x02001007 w[0]=0x1`，即 `APM_CMD_RSP_GET_SPF_STATE`，**SPF state = 1（ONLINE）**，token 原样配对。
+- **两条对移植者重要的固件行为**：
+  1. ADSP 冷启后会在 GLINK 上**主动发 VERSION**（本机 RX FIFO 首帧即 `cmd=0 ver=1 features=7`）并**主动广播一批通道 OPEN**（实测 `pcie_drv`、`mhi_sat`、`IPCRTR`、`LOOPBACK_CTL_LPASS`、`fastrpcglink-apps-dsp`、`adsp_apps`、`PMIC_LOGS_ADSP_APPS`、`PMIC_RTR_ADSP_APPS`）。因此 `adsp_apps` 的远端 OPEN 可能早于我们的注册：若当时被当作 unknown 丢弃，之后 AP 主动 OPEN 只会得到 OPEN_ACK 而等不到对端 OPEN（`ack=1 rem=0` 永久半开）。修复：记录 unknown OPEN 的 `name→rcid`，通道注册后用该 rcid 补发 `OPEN_ACK`（`tools/adsp_pil_probe/QcomGlink.c` 的晚到 ACK 扩展）。
+  2. 驱动重装/重跑时必须**避免在 ADSP 仍在运行时重跑 PAS `INIT_IMAGE`/`AUTH_AND_RESET`**：实测会令整机硬挂（SCM/TZ 不返回，无 bugcheck dump）。重启设备、重新 RAM boot 一个全新的 Windows 后从 stage 1 顺序执行即可；stage 9 在 `AUTH_AND_RESET(1)` 前（DSP halted）清零 SMEM 478 的 GLINK 索引，保证 ADSP 重启后 ring 从 0 开始。
+- **边界**：本阶段没有配置任何 audio 端口、没有触碰功放；M2（最小出声）尚未开始。源码与更多踩坑见 [`tools/adsp_pil_probe/`](../tools/adsp_pil_probe/)。
+
 ## 5. 风险与结论
 
 - 难度：**中高**（比 VPU 高——多了 ADSP 启动的固件/TZ 不确定性；比摄像头低——不需要 ISP/3A/AVStream 全新子系统，扬声器外放路径不依赖 SoundWire codec）。
