@@ -11,7 +11,7 @@
 | 启动 | ✅ | caihong UEFI（`fastboot boot` RAM 镜像）启动 Windows 11 ARM64 26H2 到桌面 |
 | 内存 | ✅ | UEFI 高段内存修复（`patches/uefi/0001`）：可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB） |
 | GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0011`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929** |
-| Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联 WPA2‑PSK、DHCP、上网正常 |
+| Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联、DHCP、上网正常；已加入抗 PLDR 复位干扰的中断桥补丁（`patches/wifi/0001`，真机验证桥重载与多轮下载稳定） |
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
 | 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch`；仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
@@ -85,6 +85,7 @@ patches/gpu/     tb710gpu 驱动补丁 0001–0011（git am 可用）
 patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
+patches/wifi/0001  tb710wcn 中断桥抗 PLDR/复位干扰补丁（hands-off MSI 策略）
 docs/BLUETOOTH-WCN7850.md  WCN7850 蓝牙 bring-up 记录（驱动/固件/UWP-ACL 排障/验证）
 docs/VIDEO-IRIS-SM8650.md  Iris VPU 3.3 硬件视频编解码（QcomIris KMD + MF MFT）移植记录与验证
 docs/AUDIO-SM8650.md  音频硬件评估 + M1 ADSP PIL 启动实测（固件 READY）记录
@@ -174,6 +175,7 @@ git am /path/to/patches/uefi/*.patch
 |---|---|---|
 | 其余原创内容（`tools/gpu_probes/`、`tools/wcn7850_pcie_loader/` 下除 `efi_min.h` 外的源码/脚本、`docs/`、`README.md`） | MIT（见根目录 [`LICENSE`](LICENSE)） | 本项目原创补丁、探针、PCIe/Wi-Fi loader 与文档 |
 | `patches/gpu/` | AGPL-3.0-only（见 [`patches/gpu/LICENSE`](patches/gpu/LICENSE)） | 基于 [TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) `drivers/tb710gpu`（AGPL-3.0）的衍生补丁，必须遵循上游 AGPL-3.0 |
+| `patches/wifi/` | AGPL-3.0-only（见 [`patches/wifi/LICENSE`](patches/wifi/LICENSE)） | 基于 [TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) `drivers/tb710wcn`（AGPL-3.0）中断桥稳定性补丁，遵循上游 AGPL-3.0 |
 | `patches/uefi/` | BSD-2-Clause-Patent（见 [`patches/uefi/LICENSE`](patches/uefi/LICENSE)） | 基于 [caihong-UEFI](https://github.com/ABC9118/caihong-UEFI)（BSD-2-Clause-Patent）的衍生补丁 |
 | `tools/wcn7850_pcie_loader/efi_min.h` | BSD-2-Clause-Patent | 由 EDK2 头文件（`UefiSpec.h` 等）自动生成 |
 

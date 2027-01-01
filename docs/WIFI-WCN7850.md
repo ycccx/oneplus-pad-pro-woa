@@ -92,3 +92,33 @@
 - `ldok6`/`clka1` 的 cmd‑db 别名；QMP wlan_pdc 是否需要（可改用 kbuild 的 mailbox 协议）；
 - Edge 白屏根因；Win11 位置门控真正开关；
 - 长时间稳定性 / radio 开关 / 低功耗（当前 `SKIP_QMP` 未设置 AOP 休眠角）。
+## 8. PLDR 固件卡死硬复位与中断桥干扰修复（2027-01-01 已验证补丁 `tb710wcn` 1.0.0.5）
+
+### 故障现象与根因
+- 现象：Windows 运行数分钟后 Wi-Fi 图标先显示已连接随后变“未连接”，设置 → 网络和 Internet 里 WLAN 列表消失；`C:\Windows\LiveKernelReports\` 生成约 2.2 GB 的 `NetAdapterCx` 活体转储，`C:\Windows\tb710wcn.log` 尾部记录 `qcwlanhmt8380.sys unloaded`。
+- 根因（结合 `System.evtx`、微软 NetAdapterCx 开源代码与活体转储、驱动反汇编交叉确认）：
+  1. 无线网卡 `qcwlanhmt8380` 内部 **`MPCheckTxHang`（发送卡死检测）** 在连续发送卡死后逐级做恢复，前 5 级未恢复时升到第 6 级（`force rddm` 固件崩溃恢复）调用微软 NetAdapterCx 导出接口 **`NetDeviceRequestReset`** 请求**平台级设备复位（PLDR）**；`WlanLogger` 事件 1100 记录 `LE PLDR occur, call MpWdiIndicateFwStall`（`MpWdiIndicateFwStall`）。
+  2. NetAdapterCx 在 PLDR 诊断阶段（`CollectingDiagnostics`）调用 `DbgkWerCaptureLiveKernelDump` 生成 `BugCheck 0x19E`（`BUGCODE_NETADAPTER_DRIVER`）活体转储，其 `Arg1=0x54` 在官方 `verifier.hpp` `FailureCode` 枚举中为 `FailureCode_PlatformLevelDeviceResetPerformed`（不是普通看门狗超时）。写盘抓取 2.2 GB 转储期间 SSH TCP 连接被拖断。
+  3. **为什么 PLDR 后驱动没救回来**：PLDR / PCI D0 恢复过程中临时关闭 `MSI_EN`（或按向量屏蔽中断）是正常流程，而旧版 `tb710wcn` 桥监控线程每 5–50 ms 轮询 PCI ECAM，一看到 `MSI_EN=0` 或向量屏蔽位非 0 就强行写 `ctl` 重开 MSI、把 `mask` 清零（日志里的 `armed #3`），并在 `rearmed` 后主动向驱动投递 `vec 0..1` 的 DPC 回调——干扰了正在复位的驱动，随后驱动被卸载、WLAN 接口从系统消失（PnP 节点本身并未被移除，所以设置里只剩“未连接”且没有 Wi-Fi 列表）。
+
+### 修复：桥对运行后 MSI 配置“完全撒手”（hands-off）+ DPC 窗口保护（`patches/wifi/0001`，版本 1.0.0.5）
+- 一旦网卡进入 `STARTED`（`EverStarted=1`），桥**不再写 `MSI_EN`，也不再清/写单向量屏蔽寄存器 `msiMsk`**；`MSI_EN=0` 时只记录状态变化日志（便于取证），完全不碰 PCI 配置空间。仅当 `MSI_EN` 已为 1 而 MBI `Addr/Data` 被硬件复位改坏时，只写回 Addr/Data（不动 `MSI_EN` 和 `Mask`）。开机 `STARTED` 之前的初始化配置逻辑不变；若网卡驱动卸载则复位 `EverStarted` 以便下次重新加载时正常初始化。
+- DPC 派发前额外检查当前 ECAM `MSI_EN` 位：驱动主动关 MSI（D3/复位窗口）时跳过向 `qc` 的 DPC 派发并计入 `drop` 计数，杜绝在驱动关中断时调用其内部回调。
+- 记录每次适配器 `flags` 变化并立即把统计（`irqs`/`disp`/`drop`）落盘，防止驱动后续卸载时日志丢失。
+- 注意：适配器状态字里的 **`0x100` 位在正常启动/关联过程中也会出现**，不能当作“复位/停止”标志去拦截中断（实验中的 1.0.0.4 曾因误拦 `0x100` 导致中断无法正常派发，1.0.0.5 已去掉该拦截，仅保留 `STARTED` 与 `STOPPING(0x80)` 判断）。
+
+### 真机验证（2027-01-01，OPD2404 / Win11 26H2）
+- 更新桥驱动（`pnputil /add-driver ... /install`）后，`DriverVersion=1.0.0.5`（新包 `oem24.inf`），`ACPI\TBI0001` `Status=OK / CM_PROB_NONE`；桥 PnP 重启过程中 Wi-Fi 自动断开并**自动重连回已保存热点（866.7 Mbps）**，SSH 30 秒内恢复。
+- 桥日志确认 `hands-off MSI policy enabled (no PCI MSI register writes)`，状态含 `0x100` 时 **`drop=0/0` 且 `disp` 正常增长派发**。
+- 连续 5 轮 Wi-Fi 下载测试（每轮 24 MB 局域网文件）全部成功，每轮外网 ping 延迟约 15–16 ms、0% 丢包；系统日志无新增 PLDR（`WlanLogger` 1100）或新 `NetAdapterCx` 活体转储，驱动未再卸载。
+- 边界说明：
+  - 本补丁消除的是“发生 PLDR/复位时桥把驱动推死”的放大因素；首次触发 `MPCheckTxHang` 固件发送卡死的底层诱因（可能与空闲省电/SLPM、PCIe ASPM/D3Cold 或非原生链路状态有关）仍需更长周期观察，补丁不夸大承诺永不再触发 PLDR。
+  - Win11 24H2/26H2 的 WLAN 查询/列表 API（非打包 `netsh` 的 `WlanGetAvailableNetworkList` 返回 `Access denied`，提示需要位置权限）属于系统隐私门控（老现象，见上文第 7 节位置权限门控）；底层扫描与自动关联已验证正常（`WlanLogger` 连接日志含候选 BSSID 列表且自动关联成功、外网正常）。
+
+## 回滚方式（驱动）
+删除新包并恢复原包（或运行安装时准备好的回滚脚本）：
+
+```powershell
+# 例如新包为 oem24.inf（以 pnputil /enum-drivers 中 tb710wcn.inf 对应实际 Published Name 为准）
+pnputil /delete-driver oem24.inf /uninstall
+```

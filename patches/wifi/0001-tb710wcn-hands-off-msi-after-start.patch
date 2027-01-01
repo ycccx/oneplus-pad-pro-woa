@@ -1,0 +1,238 @@
+From: OPD2404 WoA Project <noreply@users.noreply.github.com>
+Subject: [PATCH] tb710wcn: hands-off MSI config once adapter started (prevent PLDR recovery interference)
+
+Once qcwlanhmt8380 has reached STARTED, the monitor thread used to treat MSI_EN=0
+or per-vector mask bits as errors and force MSI_EN=1 + mask=0 via PCI ECAM writes,
+and also kick vec0..1 DPCs into qcwlan mid-reset. When qcwlanhmt8380 detects a TX
+hang and escalates to MPCheckTxHang case 6 -> NetDeviceRequestReset (PLDR), this
+bridge interference raced with PLDR / D0 recovery and qcwlan unloaded, leaving no
+Wi-Fi network interface in Settings until reboot.
+
+Changes in bridge v1.0.0.5:
+- Hands-off after STARTED (and EverStarted until qcwlan unload): never write
+  MSI_EN or per-vector mask (msiMsk). Log MSI_EN transitions without touching PCI
+  config; only rewrite MBI Addr/Data when MSI_EN is already 1 and address/data
+  were altered.
+- Keep original MSI arming behavior only before adapter STARTED (boot attach).
+- Guard DPC dispatch with current ECAM MSI_EN bit so DPCs into qcwlan are skipped
+  while driver intentionally has MSI disabled (D3 / reset window).
+- Log adapter flags transitions with IRQ/dispatch/drop counters and flush to
+  disk immediately so unload-time evidence is preserved.
+
+Note: bit 0x100 of adapter flags occurs during normal startup/connect and must
+NOT be treated as a stop/recover flag.
+
+---
+--- a/drivers/tb710wcn/tb710wcn.c
++++ b/drivers/tb710wcn/tb710wcn.c
+@@ -240,6 +240,11 @@
+     ULONG           LogFlushedLen;
+     char            LogBuf[8192];
+     char            LogSnap[8192];
++
++    /* v1.0.0.4 reset-safety state (zero-initialized by IoCreateDevice) */
++    volatile ULONG  EverStarted;       /* adapter has reached STARTED since bridge load */
++    volatile ULONG  LastLoggedFlg;     /* last adapter flags value logged for transitions */
++    volatile ULONG  LastMsiEnState;    /* last MSI_EN bit value logged post-start (0 or 1, init 0xFFFFFFFF) */
+ } TBWCN_DEVEXT, *PTBWCN_DEVEXT;
+ 
+ /* ============================================================================
+@@ -348,6 +353,24 @@
+  * WCN7850 PCIe ECAM MSI Capability Enforcement (0x60100050 -> MBI 0x17110040)
+  * ============================================================================ */
+ 
++/* Read qcwlan adapter flags safely (returns 0 if module not found / magic not ready). */
++static ULONG TbWcnReadAdapterFlags(PTBWCN_DEVEXT dev) {
++    PUCHAR qcBase = __atomic_load_n(&dev->QcBase, __ATOMIC_ACQUIRE);
++    if (!qcBase || !MmIsAddressValid(qcBase + QCL_RVA_EXPORT)) return 0;
++    TB710_QCL_EXPORT *exp = (TB710_QCL_EXPORT *)(qcBase + QCL_RVA_EXPORT);
++    if (exp->Magic != QCL_EXPORT_MAGIC) return 0;
++    PUCHAR pAdp = (PUCHAR)exp->pAdapter;
++    if (!pAdp || !MmIsAddressValid(pAdp + QCL_ADAPTER_FLAGS_OFF)) return 0;
++    return *(volatile ULONG *)(pAdp + QCL_ADAPTER_FLAGS_OFF);
++}
++
++static BOOLEAN TbWcnIsAdapterHealthy(PTBWCN_DEVEXT dev) {
++    ULONG flg = TbWcnReadAdapterFlags(dev);
++    /* Only STARTED and STOPPING(0x80) are authoritative. Bit 0x100 occurs during normal start/connect! */
++    return ((flg & QCL_ADAPTER_FLAG_STARTED) != 0u) &&
++           ((flg & QCL_ADAPTER_FLAG_STOPPING) == 0u);
++}
++
+ static BOOLEAN TbWcnEnsureEcamMsi(PTBWCN_DEVEXT dev, BOOLEAN forceLog) {
+     volatile PUCHAR ecam = dev->EcamVa;
+     if (!ecam) return FALSE;
+@@ -368,7 +391,7 @@
+         return FALSE;
+     }
+ 
+-    /* Check PCI Power Management status (PMCSR): only arm MSI in D0 */
++    /* Check PCI Power Management status (PMCSR): only touch MSI in D0 */
+     ULONG cmdSts = ReadReg32((volatile ULONG *)(ecam + 0x04));
+     if ((cmdSts >> 16) & 0x0010u) {
+         ULONG capPtr = ReadReg32((volatile ULONG *)(ecam + 0x34)) & 0xFCu;
+@@ -400,24 +423,53 @@
+     }
+ 
+     USHORT msiCtl  = (USHORT)(cap50 >> 16);
+-    BOOLEAN is64   = (msiCtl & 0x0080u) != 0; /* WCN7850: 0 (32-bit MSI!) */
+-    BOOLEAN hasMsk = (msiCtl & 0x0100u) != 0; /* WCN7850: 1 (Per-Vector Maskable!) */
++    BOOLEAN is64   = (msiCtl & 0x0080u) != 0;
++    BOOLEAN hasMsk = (msiCtl & 0x0100u) != 0;
+     ULONG dataOff  = is64 ? 0x5Cu : 0x58u;
+-    ULONG maskOff  = is64 ? 0x60u : 0x5Cu;
+-
+     ULONG addrLo = ReadReg32((volatile ULONG *)(ecam + 0x54));
+     ULONG addrHi = is64 ? ReadReg32((volatile ULONG *)(ecam + 0x58)) : 0u;
+     USHORT msiDat = (USHORT)(ReadReg32((volatile ULONG *)(ecam + dataOff)) & 0xFFFFu);
++
++    /*
++     * v1.0.0.4 HANDS-OFF POLICY after adapter STARTED (or EverStarted):
++     * During PLDR / driver reset / power transitions, pci.sys and qcwlan intentionally
++     * clear MSI_EN or mask vectors. Forcing MSI_EN=1 and clearing msiMsk mid-reset
++     * caused bridge rearm #3 + DPC kicks into a resetting driver (driver then unloaded).
++     * So once EverStarted:
++     *   - NEVER toggle MSI_EN and NEVER write per-vector mask (msiMsk);
++     *   - if MSI_EN==0, leave PCI config space 100% untouched and log transitions;
++     *   - only if MSI_EN==1 and MBI address/data were altered by hardware link reset,
++     *     rewrite Addr/Data only (with MSI_EN already enabled, never touching msiCtl).
++     */
++    if (dev->EverStarted || TbWcnIsAdapterHealthy(dev)) {
++        ULONG msiEnNow = (msiCtl & 0x0001u) ? 1u : 0u;
++        if (dev->LastMsiEnState == 0xFFFFFFFFu || dev->LastMsiEnState != msiEnNow) {
++            dev->LastMsiEnState = msiEnNow;
++            LogStr(dev, "[TBWCN] MSI_EN state post-start = "); LogDec(dev, msiEnNow);
++            LogStr(dev, " ctl=0x"); LogHex64(dev, msiCtl, 4);
++            LogStr(dev, " (hands-off, no PCI MSI register writes)\r\n");
++        }
++        if (msiEnNow == 0u) {
++            return FALSE;
++        }
++        BOOLEAN addrWrong = (addrLo != TBWCN_MBI_ADDR) || (is64 && addrHi != 0u) || (msiDat != (USHORT)TBWCN_SPI_BASE);
++        if (!addrWrong) {
++            return FALSE;
++        }
++        WriteReg32((volatile ULONG *)(ecam + 0x54), TBWCN_MBI_ADDR);
++        if (is64) WriteReg32((volatile ULONG *)(ecam + 0x58), 0u);
++        *(volatile USHORT *)(ecam + dataOff) = (USHORT)TBWCN_SPI_BASE;
++        KeMemoryBarrier();
++        __atomic_add_fetch(&dev->EcamRearmCount, 1, __ATOMIC_RELAXED);
++        LogStr(dev, "[TBWCN] POST-START ADDR-ONLY MSI fix (ctl/mask untouched) ctl=0x");
++        LogHex64(dev, msiCtl, 4); LogStr(dev, "\r\n");
++        return TRUE;
++    }
++
++    /* Pre-start / boot attach only: enforce full MBI config so initial MSI enable goes to MBI. */
++    ULONG maskOff = is64 ? 0x60u : 0x5Cu;
+     ULONG msiMsk = hasMsk ? ReadReg32((volatile ULONG *)(ecam + maskOff)) : 0u;
+     USHORT pciCmd = (USHORT)(ReadReg32((volatile ULONG *)(ecam + 0x04)) & 0xFFFFu);
+-
+-    /*
+-     * Desired state (32-bit maskable MSI on WCN7850: 0x54=Addr, 0x58=Data, 0x5C=Mask):
+-     *   AddrLo = 0x17110040, AddrHi = 0 (if 64-bit)
+-     *   Data   = 800 (0x0320) -> vectors 0..15 hit GIC SPIs 800..815
+-     *   Mask   = bits[15:0] == 0 (all 16 vectors unmasked!)
+-     *   MsiCtl: MME[6:4] = 4 (16 vectors, 0x0040) | MSI_EN[0] = 1 -> (ctl & 0x71) == 0x41
+-     */
+     BOOLEAN needArm = (addrLo != TBWCN_MBI_ADDR) ||
+                       (is64 && addrHi != 0u) ||
+                       (msiDat != (USHORT)TBWCN_SPI_BASE) ||
+@@ -580,6 +632,15 @@
+         return;
+     }
+ 
++    /* v1.0.0.4: never dispatch into qcwlan DPCs while MSI is disabled in PCI ECAM (D3/PLDR window). */
++    if (dev->EcamVa) {
++        ULONG ecam50 = ReadReg32((volatile ULONG *)(dev->EcamVa + 0x50));
++        if (((ecam50 >> 16) & 0x0001u) == 0u) {
++            __atomic_add_fetch(&dev->DropNotReady, 1, __ATOMIC_RELAXED);
++            return;
++        }
++    }
++
+     USHORT dpBase = *(volatile USHORT *)(qcBase + QCL_RVA_DP_BASE_U16);
+     ULONG dpcMode = 0;
+     if (MmIsAddressValid(pAdapter + QCL_ADAPTER_DPCMODE_OFF))
+@@ -703,10 +764,17 @@
+     LogFlushToFile(dev);
+ 
+     while (__atomic_load_n(&dev->StopThread, __ATOMIC_ACQUIRE) == 0) {
++        BOOLEAN flagsChanged = FALSE;
+         /* 1. Keep WCN7850 ECAM 0x50 armed with MBI 0x17110040 / SPI 800 */
+         BOOLEAN rearmed = TbWcnEnsureEcamMsi(dev, FALSE);
+         if (rearmed) {
+             fastTicksLeft = 2000; /* stay in 5ms fast mode for 10s after any ECAM MSI rearm */
++        }
++
++        /* Mark EverStarted as soon as adapter reports healthy STARTED (enables hands-off MSI policy) */
++        if (TbWcnIsAdapterHealthy(dev) && !dev->EverStarted) {
++            dev->EverStarted = 1;
++            LogStr(dev, "[TBWCN] ADAPTER STARTED observed: hands-off MSI policy enabled (no MSI_EN/mask writes)\r\n");
+         }
+ 
+         /* 2. Discover or verify qcwlanhmt8380.sys module */
+@@ -729,6 +797,8 @@
+             } else if (!found && prev != NULL) {
+                 __atomic_store_n(&dev->QcBase, NULL, __ATOMIC_RELEASE);
+                 __atomic_store_n(&dev->QcSize, 0, __ATOMIC_RELEASE);
++                dev->EverStarted = 0;
++                dev->LastMsiEnState = 0xFFFFFFFFu;
+                 loggedStarted = FALSE;
+                 LogStr(dev, "[TBWCN] qcwlanhmt8380.sys unloaded\r\n");
+                 LogFlushToFile(dev);
+@@ -753,18 +823,27 @@
+                 PUCHAR pAdp = (PUCHAR)exp->pAdapter;
+                 if (pAdp && MmIsAddressValid(pAdp + QCL_ADAPTER_FLAGS_OFF)) {
+                     ULONG flg = *(volatile ULONG *)(pAdp + QCL_ADAPTER_FLAGS_OFF);
++                    if (flg != dev->LastLoggedFlg) {
++                        dev->LastLoggedFlg = flg;
++                        flagsChanged = TRUE;
++                        LogStr(dev, "[TBWCN] ADAPTER FLAGS changed to 0x");
++                        LogHex64(dev, flg, 8);
++                        LogStr(dev, "\r\n");
++                        TbWcnLogStats(dev, "FLAG_CHG");
++                    }
+                     if ((flg & QCL_ADAPTER_FLAG_STARTED) && !(flg & QCL_ADAPTER_FLAG_STOPPING)) {
+                         if (!loggedStarted) {
+                             loggedStarted = TRUE;
+-                            TbWcnEnsureEcamMsi(dev, FALSE);
+-                            /* Kick vec 0..1 once in case MHI fired during pci.sys MSI-disable window */
+-                            __atomic_add_fetch(&dev->KickCount, 1, __ATOMIC_RELAXED);
+-                            __atomic_fetch_or(&dev->PendingMask, 0x3u, __ATOMIC_SEQ_CST);
+-                            KeInsertQueueDpc(&dev->DispatchDpc, NULL, NULL);
++                            /* v1.0.0.4: kick vec 0..1 once only when MSI_EN is currently enabled */
++                            if (dev->EcamVa && (((ReadReg32((volatile ULONG *)(dev->EcamVa + 0x50)) >> 16) & 1u) != 0u)) {
++                                __atomic_add_fetch(&dev->KickCount, 1, __ATOMIC_RELAXED);
++                                __atomic_fetch_or(&dev->PendingMask, 0x3u, __ATOMIC_SEQ_CST);
++                                KeInsertQueueDpc(&dev->DispatchDpc, NULL, NULL);
++                            }
+                             TbWcnLogStats(dev, "QCL_ACTIVE_KICK");
+                             LogFlushToFile(dev);
+                         } else if (rearmed) {
+-                            /* Kick MHI/CE vectors after post-D3/reset MSI rearm so no wake IRQ is lost */
++                            /* Only addr-only fix returns rearmed post-start (MSI_EN already 1) */
+                             __atomic_add_fetch(&dev->KickCount, 1, __ATOMIC_RELAXED);
+                             __atomic_fetch_or(&dev->PendingMask, 0x3u, __ATOMIC_SEQ_CST);
+                             KeInsertQueueDpc(&dev->DispatchDpc, NULL, NULL);
+@@ -774,8 +853,8 @@
+             }
+         }
+ 
+-        /* 4. Flush diagnostics only on ECAM rearm or boot milestones (no steady-state disk churn) */
+-        if (rearmed || (ticks == 200) || (ticks == 1000)) {
++        /* 4. Flush diagnostics on ECAM rearm, flag change, or boot milestones */
++        if (rearmed || flagsChanged || (ticks == 200) || (ticks == 1000)) {
+             if (ticks == 200 || ticks == 1000) {
+                 TbWcnLogStats(dev, "STAT");
+             }
+--- a/drivers/tb710wcn/tb710wcn.inf
++++ b/drivers/tb710wcn/tb710wcn.inf
+@@ -3,7 +3,7 @@
+ Class       = System
+ ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+ Provider    = %ManufacturerName%
+-DriverVer   = 12/12/2026,1.0.0.3
++DriverVer   = 01/01/2027,1.0.0.5
+ CatalogFile = tb710wcn.cat
+ PnpLockdown = 1
+ 
