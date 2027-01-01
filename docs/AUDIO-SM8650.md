@@ -1,6 +1,6 @@
 # 音频可行性评估（SM8650 / OPD2404，2027-01-01）
 
-> 状态：**调研评估完成，尚未实施**（截至本文件写入时，本机音频未出声）。本文件只做可行性、路线、工作量与风险说明，不含任何实测出声结论。
+> 状态：**M0 采集完成，M1 ADSP PIL 硬件启动已在 Windows 真机打通（固件报告 READY）**；GLINK/GPR 与扬声器出声尚未实现。本文不含任何“已出声”结论。
 
 ## 1. 本机硬件事实（来自 OPD2404 原厂设备树，只读解析）
 
@@ -26,7 +26,7 @@
 - **路线 A（优先验证）**：Windows 驱动里调用 SCM/PAS 自己加载并启动 ADSP（参考公开的 SM8550 WoA 实现：`s23-windows-11` 的 `BootAdspFresh` / `SharkyWoA/QcomAudio` 的 ADSP PIL 代码）。优点：不改 UEFI、不刷写、失败只是驱动加载失败；与现有 ROOT\ 软节点驱动模式一致。未知：Windows 内核态调用 SCM 的通道是否通用、本机 TZ 是否放行（固件必须用本机 Android 自带的厂商签名 `adsp.mbn` / `adsp_dtb.mbn`）。
 - **路线 B（兜底）**：在 caihong UEFI 里补 PIL（照 TB710FU：`PILDxe` + `uefipil.cfg` 的 `FULL_ADSP`/`FULL_ADSP_DTB` + 时钟投票）。优点：已被 TB710FU 验证。缺点：涉及 Qualcomm 厂商二进制（不符合 caihong 上游「不含厂商二进制」的政策，只能本地/私有构建）且每次验证要重启 RAM-boot。
 
-## 4. 实施里程碑（尚未开始）
+## 4. 实施里程碑（M0 已完成，M1 ADSP 启动已完成，GLINK/出声进行中）
 
 | 阶段 | 内容 | 验收 |
 |---|---|---|
@@ -44,6 +44,15 @@
 - **拓扑**：声卡 `pineapple-mtp-snd-card`，扬声器后端 `TDM-LPAIF-RX-SECONDARY`（PCM 23，multicodec），TLMM gpio121/123/122/124 = `i2s1_*`，6 个 slot 为 {0,1,2,3,5,6}。
 - **路线 A 静态验证通过**：公开的 SM8550 Windows 驱动 `s23-windows-11`（MIT）与 `QcomAudio`（AGPL-3.0）都在 Windows 内核里用 `smc #0` 调 SCM/PAS 自启 ADSP（PAS_ID: ADSP=1、ADSP_DTB=36；先 dtb 后主镜像；`PAS_INIT_IMAGE`/`PAS_AUTH_AND_RESET` 等），S23 真机实测播放通过，可直接作为 M1 改板底座（改 SM8650 的 carveout 地址/投票/SMP2P 等）。
 - **内存前提**：当前启动镜像（ramfix-v3 变体）把 `PIL_Reserved` 截到 `0x9B000000` 并在高段放开，ADSP carveout（`0x9de80000..0xA3180000`）不在 Windows 内存图内，不会被 Windows 分配。
+
+## 4.2 M1 ADSP PIL 启动实机验证（2027-01-01）
+
+- **结果**：在 Windows 11 ARM64 26H2 桌面，通过分阶段 IOCTL 驱动（PnP 空闲，不动硬件；测试签名 ROOT 软节点 `ROOT\TB710ADSP`）依次执行 stage 1–9，全部返回 `0`，随后读 SMP2P `slave-kernel` 得到 **`0x6` = `kReady(0x2) | kHandover(0x4)`**，`kFatal(0x1)` 为 `0`，连续多次轮询稳定，过程无蓝屏。
+- **修正 M0 两处误记**：① 离线细查 ELF phdr，`adsp` 实际有 **55 个 PT_LOAD 段**（`ph[1]..ph[55]`，含 2 个纯 BSS 零填充段）而非 41 个，与 `.b01..b55` 一一对应；② 所有 PT_LOAD 段 `p_flags` 均带 **`0x08000000`（`QCOM_MDT_RELOCATABLE`）**，因此 `INIT_IMAGE` 后必须调用 **`PAS_MEM_SETUP`**（本阶段已补上并在 PAS 36 与 PAS 1 上均返回 `0`）。
+- **QMP/RPMh/SMP2P 实测细节**：AOSS QMP 位于 `0x0C300000`（magic `0x4D41494C`），邮箱 `DOWN` 状态值为 `0xFFFF0000`（不是 0）、`UP` 为 `0x0000FFFF`（Linux `qcom_aoss.c` 定义）；握手完成后 `load_state adsp on` 约 5 ms 被 AOP 取走。RPMh 在 RSC `drv@2`（`0x17A20000`，TCS 偏移 `0xD00`、stride `0x2A0`）的 **TCS1** 投票，`level_index(0x180)` 对应 `lcx` 索引 7、`lmx` 索引 4，`xo` 数据值为 3，投票后 TCS1 done 位正常置位。
+- **踩坑：SMEM 跨分区 XPU 保护导致 `0x124` 蓝屏**：排查阶段 `status` 曾连续触发 `0x124 (0x11)`（WHEA / ARM64 SError）重启，最终用逐步写盘检查点锁定为遍历全部 SMEM 分区查 item 423 时读取了其它子系统的 XPU 保护私有分区。改为只查 APPS↔ADSP 和 GLOBAL（`0xFFFE`）后彻底解决。另外 SMEM item 423 中的历史崩溃字符串在热重启后不会自动清零，不能仅凭非空文本判断本次启动失败。
+- **复现源码与说明**：见 [`tools/adsp_pil_probe/`](../tools/adsp_pil_probe/)。
+- **当前边界与下一步**：ADSP 报告 `kHandover`（请求主机接管/服务其通道），必须在就绪后**立即接管 GLINK**，不宜长期无人服务地空转（本次在 ADSP 运行后未接通 GLINK 并静置数分钟，随后遇到 Wi-Fi 网络消失/掉线现象，因果关系仍在排查）。下一阶段严格按同 SoC 已验证顺序做 GLINK：先被动响应 `PMIC_RTR_ADSP_APPS`（对端 `OPEN` 后再发本地 `OPEN`，不主动先发）并等其达到 READY，再主动 `OPEN adsp_apps`（严禁向半开通道发 `SIGNALS`），随后发纯查询 GPR `APM_CMD_GET_SPF_STATE`（不触碰功放）。
 ## 5. 风险与结论
 
 - 难度：**中高**（比 VPU 高——多了 ADSP 启动的固件/TZ 不确定性；比摄像头低——不需要 ISP/3A/AVStream 全新子系统，扬声器外放路径不依赖 SoundWire codec）。

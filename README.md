@@ -15,7 +15,7 @@
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
 | 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch`；仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
-| 音频 | 🔬 M0 硬件采集完成（未实施） | 本机为 WCD939x + 6×AW88261（I²S1，TLMM gpio121–124，ACF 8 通道）；同 SoC 的 Lenovo TB710FU 有开源音频实现；caihong UEFI 不启动 ADSP，路线 A（Windows 驱动内 SCM/PAS 自启）已有公开 SM8550 实测代码可照；M0 数据与里程碑见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md) |
+| 音频 | 🟡 M1 ADSP 启动已打通（GLINK/出声进行中） | ADSP PIL 在 Windows 内核通过 SCM/PAS 冷启动成功，stage 1–9 全过，SMP2P `slave-kernel` 报告 `0x6`（`kReady` 就绪）；补齐了可重定位固件必需的 `PAS_MEM_SETUP`；尚未出声。驱动源码与踩坑记录见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
 | 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
 
 另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
@@ -69,6 +69,7 @@
 | Wi‑Fi（WCN7850，2026-12-31） | 自研 UEFI `PcieWifiLoader.efi` 点亮 PCIe0（`ltssm=0x111 linkup=1`）→ Windows 枚举出 `ACPI\PNP0A08`、`17CB:0113`(RC)、`17CB:1107`(WCN7850) → `tb710wcn` 中断桥 OK（GICv3‑MBI SPI 800..815，中断计数持续增长）→ `qcwlanhmt8380`（补丁版）驱动 RUNNING、出现 `WLAN` 网卡 → 自动关联 WPA2‑PSK AP、DHCP 取址、ping 网关/外网 0% 丢失；Edge（`--no-sandbox --disable-gpu`）可正常打开网页 |
 | 蓝牙（WCN7850 UART，2027-01-01） | `tb710bt` 1.0.0.12（BTHX lower filter；caps `MaxAclTransferInSize=1025 / ScoSupport=2 / MaxScoChannels=1` 过 `BthMini` 26100.9444 强校验）→ 固件 `hmtbtfw20.tlv` + `hmtnv20.bin` 下载、`HCI_Reset` OK、controller READY → 修好整盘 ACL（`C:\Windows` 继承恢复 + split 资源包 ACL）后：设置 → 蓝牙 →「添加设备」→ DevicesFlow 扫描列表出现周围设备（HCI `0x0401` Inquiry ×3、`0x200C` LE Scan、`0x3E` LE Adv Report ~3300 条）；手机发起配对 → 原生「为设备配对」PIN 窗 → 点「是」→ HCI `0x042C User Confirmation Request Reply` → `0x36 Simple Pairing Complete status=0x00` → Link Key → 服务节点（Avrcp / Object Push / PAN NAP / Phonebook PSE）枚举 |
 | 视频编解码（Iris VPU 3.3，2027-01-01） | `QcomIris.sys`（SM8650 VPU 3.3 KMD，ROOT\QCOMIRIS 软节点 → poll_mode）+ `WinQcomIrisMft.dll`（MF 解码/编码 MFT，ARM64X + x86）+ OPD2404 原机 `vpu33_4v.mbn`（vendor-signed）。`GET_INFO state=2 fw_rc=0`（fw `14:video-firmware.3.4-…`）；`iris_verify`：`DECODE_H264 ok=1 128x128 bytes=24576 depth=8`，`NV12_VERIFY nonzero=24576/24576 y_avg=116`，`MFT_ENUM H264=2 HEVC=2 VP9=2 AV1=2`；MF SourceReader 硬解 640×360 H.264 MP4 400 帧/984 ms（驱动日志 `IRIS_OPEN 640x360`）；硬编 H.264 30 帧 191,076 B（SPS/PPS/IDR 各 1）→ 回解 30 帧；硬编 HEVC 30 帧 206,750 B（VPS/SPS/PPS/IDR）→ 回解 30 帧；编出的 H.264 封 MP4 后 SourceReader 解 30 帧/109 ms；补测：D3D11VA 桥（`QcomIrisD3d11Va*` vtbl）H.264/HEVC 各 30/30 帧（31–32 ms）；P010 10-bit HEVC 编 30 帧并回解（P010 输出）；4K 3840×2160 30 帧 编 ≈25–27 fps / 解 ≈53–91 fps |
+| ADSP PIL 启动（2027-01-01） | 分阶段 IOCTL 驱动（`ROOT\TB710ADSP`，测试签名）：SMP2P item 429 初始化 → AOSS QMP `adsp load_state=on`（5 ms 被 AOP 消费）→ RPMh TCS1 投票 → PAS 36（DTB，`0x9DE80000`）`INIT_IMAGE`+`MEM_SETUP`+`AUTH_AND_RESET` → PAS 1（ADSP，`0x9DF00000`，55 个 LOAD 段）`INIT_IMAGE`+`MEM_SETUP`+`AUTH_AND_RESET` 全部成功 → SMP2P `slave-kernel = 0x6`（`kReady\|kHandover`，无 Fatal），零蓝屏 |
 
 上述验证使用的最小测试程序源码与编译踩坑说明在 **`tools/gpu_probes/`**（子系统版本必须写 `6.02`，写 `10.00` 会 `0xC000007B`）。
 - 驱动为**本地测试签名**（自签证书）；正式分发/日常使用请使用自签名安装流程或自行处理签名。
@@ -86,9 +87,10 @@ docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
 docs/BLUETOOTH-WCN7850.md  WCN7850 蓝牙 bring-up 记录（驱动/固件/UWP-ACL 排障/验证）
 docs/VIDEO-IRIS-SM8650.md  Iris VPU 3.3 硬件视频编解码（QcomIris KMD + MF MFT）移植记录与验证
-docs/AUDIO-SM8650.md  音频可行性评估（硬件事实 / ADSP 缺口 / 路线与里程碑，未实施）
+docs/AUDIO-SM8650.md  音频硬件评估 + M1 ADSP PIL 启动实测（固件 READY）记录
 tools/gpu_probes/      GPU 能力自测程序（Vulkan/D3D11/OpenGL/D3D12/刷新率）
 tools/wcn7850_pcie_loader/  PCIe0 上电 loader（UEFI 应用）+ WCN7850 SSDT 源码 + Windows 安装/验证脚本
+tools/adsp_pil_probe/    ADSP PIL 分阶段启动验证驱动与用户态控制工具（stage 1–13）
 ```
 
 ### patches/gpu（tb710gpu）
