@@ -81,4 +81,4 @@ cd scripts/stage3-drivers/touch
 - idle 循环：`DelayMs(1)`，读 `INTR_STATUS bit0`（有边沿则写 0 清除）并读 IO 电平兜底；有锁存或电平变化立即回 dense 采样；
 - gate-off / 重新 arm 时清锁存；与 TB710FU `tb710touch` 同 SoC/NT36532 的机制一致。
 
-**实测**：`T1 G162 latch arm ctl=0002->0002 icfg=0742->0756 rb=0756 stat=00`、`T1 int gate on (rearm)`；空闲 CPU7 0.1–3%（整机 ~3.4%），首点恢复。
+**实测**：`T1 G162 latch arm ctl=0002->0002 icfg=0742->0756 rb=0756 stat=00`、`T1 int gate on (rearm)`；空闲 CPU7 0.1–3%（整机 ~3.4%）；用户实机体验：滑动顺滑，静置后第一次点击几乎一定响应。上游 PR #4（`ABC9118/caihong-UEFI#4`）已更新为同一实现。
