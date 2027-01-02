@@ -1,0 +1,341 @@
+From 0000000000000000000000000000000000000002 Mon Sep 17 00:00:00 2001
+From: OPD2404 WoA Project <noreply@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 20:25:00 +0800
+Subject: [PATCH] gpu: firmware-level AutoDfps adaptive refresh (30/60/120/144)
+
+Add firmware-level adaptive refresh in the Adreno750 KMD (disp.c) for the
+OPD2404 CSOT NT36532 LTPS panel (7 discrete rates 30/48/50/60/90/120/144 Hz,
+no LTPO/1 Hz). Mirrors the macOS UniXNU ProMotion auto-Hz policy and keeps
+Android-side refresh tweaks out of the picture.
+
+Registry Parameters (HKLM\SYSTEM\CurrentControlSet\Services\Adreno750\Parameters):
+  AutoDfps=1 (default 0/off), AutoDfpsMaxHz=0 (follow g_TargetHz; or 90/120/144),
+  AutoDfpsMidHz=60, AutoDfpsMinHz=30, AutoDfpsIdleMidMs=400, AutoDfpsIdleMinMs=2000.
+
+Behaviour:
+  * idle >= 400 ms -> mid (60 Hz), idle >= 2 s -> min (30 Hz);
+  * real interaction (>=4 consecutive presents with <=150 ms gaps, tracked in
+    DispAutoDfpsNoteActivity) resets the idle timer and raises back to max;
+  * one-shot blinking/caret/single heartbeat presents do NOT count as activity;
+  * skipped while display blank, panel asleep, mode switch hold, or DFPS
+    transition in flight; switching reuses the verified DispHwSetRefreshHz
+    (same-DCS-group VFP-only for 120/60/30, 7-mode verified).
+
+Verified on OPD2404 (KMD 0030): idle 144->60->30 Hz stays at 30 Hz, window
+animation raises 30->144 in ~16 ms, stops -> 60 -> 30, no HwRecover events;
+Geekbench 6 CPU 1913 single / 6628 multi (native Snapdragon 8 Gen 3 class).
+---
+ drivers/tb710gpu/src/disp.c | 255 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 255 insertions(+)
+
+diff --git a/drivers/tb710gpu/src/disp.c b/drivers/tb710gpu/src/disp.c
+index 1a2c78a..c451f55 100644
+--- a/drivers/tb710gpu/src/disp.c
++++ b/drivers/tb710gpu/src/disp.c
+@@ -174,6 +174,23 @@ static volatile LONG            g_AppliedDbv = -1;
+ static KEVENT                   g_ScanKickEvent;
+ static KEVENT                   g_ScanStopEvent;
+ static PKTHREAD                 g_ScanThread = NULL;
++
++/* kmd_0027 AutoDfps (firmware-level adaptive refresh) */
++static volatile LONG            g_AutoDfpsEnabled = 0;
++static volatile LONG            g_AutoDfpsMaxHz = 0;
++static volatile LONG            g_AutoDfpsMidHz = 60;
++static volatile LONG            g_AutoDfpsMinHz = 30;
++static volatile LONG            g_AutoDfpsIdleMidMs = 400;
++static volatile LONG            g_AutoDfpsIdleMinMs = 2000;
++static volatile LONG64          g_AutoDfpsLastActQpc = 0;
++static volatile LONG64          g_AutoDfpsLastPresQpc = 0;
++static volatile ULONG           g_AutoDfpsBeats = 0;
++static volatile ULONG           g_AutoDfpsBursts = 0;
++static volatile LONG            g_AutoDfpsFastRun = 0;
++static KEVENT                   g_AutoDfpsKick;
++static PKTHREAD                 g_AutoDfpsThread = NULL;
++static volatile LONG            g_AutoDfpsStopFlag = 0;
++static ULONG                    g_AutoDfpsSwitches = 0;
+ static volatile LONG            g_ScanPending = 0;
+ static KDPC                     g_ScanDpc;
+ static volatile UCHAR          *g_MdpVa = NULL;
+@@ -1193,6 +1210,206 @@ static VOID DispKickScanout(VOID)
+     }
+ }
+ 
++
++/* ---- kmd_0027 AutoDfps: firmware-level adaptive refresh ------------------------------ */
++static ULONG DispAutoDfpsReadParam(PCWSTR Name, ULONG Def)
++{
++    UNICODE_STRING keyPath, valName;
++    OBJECT_ATTRIBUTES oa;
++    HANDLE hKey = NULL;
++    ULONG out = Def;
++    UCHAR buf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
++    ULONG resLen = 0u;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        return Def;
++    }
++    RtlInitUnicodeString(&keyPath, L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\Adreno750\\Parameters");
++    InitializeObjectAttributes(&oa, &keyPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
++    if (NT_SUCCESS(ZwOpenKey(&hKey, KEY_QUERY_VALUE, &oa))) {
++        RtlInitUnicodeString(&valName, Name);
++        if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, buf, sizeof(buf), &resLen))) {
++            PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)buf;
++            if (kv->Type == REG_DWORD && kv->DataLength >= sizeof(ULONG)) {
++                out = *(const ULONG *)kv->Data;
++            }
++        }
++        ZwClose(hKey);
++    }
++    return out;
++}
++
++static UINT DispAutoDfpsResolveMax(VOID)
++{
++    LONG p = InterlockedCompareExchange(&g_AutoDfpsMaxHz, 0, 0);
++    UINT hz = (p > 0) ? (UINT)p : (UINT)InterlockedCompareExchange(&g_TargetHz, 0, 0);
++    if (Tb710LookupRefreshMode(hz) == NULL) {
++        hz = 120u;
++    }
++    return hz;
++}
++
++/* kmd_0028: a present counts as interactive activity only when it follows the previous
++ * present within 150 ms (burst).  A lone 1 Hz desktop heartbeat (blinking caret, idle
++ * spinner) does not reset the idle timer and never raises the refresh rate. */
++static VOID DispAutoDfpsNoteActivity(VOID)
++{
++    if (InterlockedCompareExchange(&g_AutoDfpsEnabled, 0, 0) == 0) {
++        return;
++    }
++    LARGE_INTEGER freq = { 0 };
++    LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
++    if (freq.QuadPart <= 0) {
++        return;
++    }
++    LONG64 prev = InterlockedExchange64(&g_AutoDfpsLastPresQpc, now.QuadPart);
++    LONG run = 0;
++    if (prev != 0 && now.QuadPart > prev) {
++        LONGLONG dtMs = ((now.QuadPart - prev) * 1000LL) / freq.QuadPart;
++        if (dtMs <= 150LL) {
++            run = InterlockedIncrement(&g_AutoDfpsFastRun);
++        } else {
++            InterlockedExchange(&g_AutoDfpsFastRun, 0);
++        }
++    } else {
++        InterlockedExchange(&g_AutoDfpsFastRun, 0);
++    }
++    /* kmd_0029: require 4 consecutive fast presents (3 short gaps) before treating the
++     * stream as real interaction; a blinking caret's 2-frame toggle is not a burst. */
++    if (run < 3) {
++        InterlockedIncrement(&g_AutoDfpsBeats);
++        return;
++    }
++    if (run == 3) {
++        InterlockedIncrement(&g_AutoDfpsBursts);
++    }
++    InterlockedExchange64(&g_AutoDfpsLastActQpc, now.QuadPart);
++    UINT cur = g_HwPanelHz;
++    if (cur != 0u && cur < DispAutoDfpsResolveMax()) {
++        if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
++            KeSetEvent(&g_AutoDfpsKick, IO_NO_INCREMENT, FALSE);
++        }
++    }
++}
++
++static VOID DispAutoDfpsForceActive(VOID)
++{
++    if (InterlockedCompareExchange(&g_AutoDfpsEnabled, 0, 0) == 0) {
++        return;
++    }
++    LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
++    InterlockedExchange64(&g_AutoDfpsLastActQpc, now.QuadPart);
++    InterlockedExchange64(&g_AutoDfpsLastPresQpc, 0);
++    InterlockedExchange(&g_AutoDfpsFastRun, 0);
++    if (KeGetCurrentIrql() <= DISPATCH_LEVEL && g_AutoDfpsThread != NULL) {
++        KeSetEvent(&g_AutoDfpsKick, IO_NO_INCREMENT, FALSE);
++    }
++}
++
++static ULONG g_AutoDfpsLogs = 0u;
++
++static KSTART_ROUTINE DispAutoDfpsThread;
++static VOID DispAutoDfpsThread(PVOID Ctx)
++{
++    LARGE_INTEGER freq = { 0 };
++    (void)Ctx;
++    (void)KeQueryPerformanceCounter(&freq);
++    if (freq.QuadPart <= 0) {
++        freq.QuadPart = 19200000LL;
++    }
++    LogPrint("disp: AutoDfps thread started freq=%lld\n", (long long)freq.QuadPart);
++
++    for (;;) {
++        LARGE_INTEGER to;
++        to.QuadPart = -1000000LL; /* 100 ms */
++        NTSTATUS wst = KeWaitForSingleObject(&g_AutoDfpsKick, Executive, KernelMode, FALSE, &to);
++        if (InterlockedCompareExchange(&g_AutoDfpsStopFlag, 0, 0) != 0) {
++            break;
++        }
++        if (wst == STATUS_WAIT_0) {
++            KeClearEvent(&g_AutoDfpsKick);
++        }
++        if (InterlockedCompareExchange(&g_AutoDfpsEnabled, 0, 0) == 0) {
++            continue;
++        }
++        LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
++        if (freq.QuadPart <= 0) {
++            continue;
++        }
++        if (InterlockedCompareExchange(&g_DisplayBlank, 0, 0) != 0 ||
++            InterlockedCompareExchange(&g_DispHwAsleep, 0, 0) != 0 ||
++            !g_DispStarted) {
++            /* never switch blanked/asleep; keep idle timer fresh so wake starts active */
++            InterlockedExchange64(&g_AutoDfpsLastActQpc, now.QuadPart);
++            InterlockedExchange64(&g_AutoDfpsLastPresQpc, 0);
++            continue;
++        }
++        if (InterlockedCompareExchange(&g_DfpsInProgress, 0, 0) != 0) {
++            continue;
++        }
++        {
++            LONGLONG hold = InterlockedCompareExchange64(&g_ModeSwitchHoldUntilQpc, 0, 0);
++            if (hold > now.QuadPart) {
++                continue;
++            }
++        }
++        UINT cur = g_HwPanelHz;
++        if (Tb710LookupRefreshMode(cur) == NULL) {
++            continue;
++        }
++        UINT maxHz = DispAutoDfpsResolveMax();
++        LONG midP = InterlockedCompareExchange(&g_AutoDfpsMidHz, 0, 0);
++        LONG minP = InterlockedCompareExchange(&g_AutoDfpsMinHz, 0, 0);
++        LONG idleMid = InterlockedCompareExchange(&g_AutoDfpsIdleMidMs, 0, 0);
++        LONG idleMin = InterlockedCompareExchange(&g_AutoDfpsIdleMinMs, 0, 0);
++        if (idleMid < 50) idleMid = 50;
++        if (idleMin <= idleMid) idleMin = idleMid + 50;
++        UINT midHz = (midP > 0) ? (UINT)midP : 60u;
++        if (Tb710LookupRefreshMode(midHz) == NULL || midHz > maxHz) midHz = maxHz;
++        UINT minHz = (minP > 0) ? (UINT)minP : 30u;
++        if (Tb710LookupRefreshMode(minHz) == NULL || minHz > midHz) minHz = midHz;
++
++        LONGLONG last = InterlockedCompareExchange64(&g_AutoDfpsLastActQpc, 0, 0);
++        if (last == 0) {
++            InterlockedExchange64(&g_AutoDfpsLastActQpc, now.QuadPart);
++            continue;
++        }
++        ULONG idleMs = 0x7FFFFFFFu;
++        if (now.QuadPart > last) {
++            LONGLONG d = now.QuadPart - last;
++            LONGLONG ms = (d * 1000LL) / freq.QuadPart;
++            idleMs = (ms > 0x7FFFFFFFLL) ? 0x7FFFFFFFu : (ULONG)(ms < 0 ? 0 : ms);
++        }
++        UINT target = maxHz;
++        if (idleMs >= (ULONG)idleMin) {
++            target = minHz;
++        } else if (idleMs >= (ULONG)idleMid) {
++            target = midHz;
++        }
++        if (target == cur) {
++            continue;
++        }
++        if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++            continue;
++        }
++        BOOLEAN ok = DispHwSetRefreshHz(target);
++        if (ok) {
++            /* kmd_0029: post-switch reaction frames must not count as an interaction burst */
++            InterlockedExchange(&g_AutoDfpsFastRun, 0);
++            InterlockedExchange64(&g_AutoDfpsLastPresQpc, 0);
++        }
++        g_AutoDfpsSwitches++;
++        if (g_AutoDfpsLogs < 512u) {
++            g_AutoDfpsLogs++;
++            LogPrint("disp: AutoDfps idle=%ums cur=%u target=%u (mid=%u min=%u max=%u) -> ok=%u n=%u beats=%u bursts=%u\n",
++                     idleMs, cur, target, midHz, minHz, maxHz, ok ? 1u : 0u, g_AutoDfpsSwitches,
++                     (ULONG)InterlockedCompareExchange(&g_AutoDfpsBeats, 0, 0),
++                     (ULONG)InterlockedCompareExchange(&g_AutoDfpsBursts, 0, 0));
++        }
++    }
++    PsTerminateSystemThread(STATUS_SUCCESS);
++}
++
+ static KSTART_ROUTINE DispScanThread;
+ static VOID DispScanThread(PVOID Ctx)
+ {
+@@ -1831,6 +2048,33 @@ NTSTATUS DispStart(PDXGKRNL_INTERFACE Dxgk)
+         }
+     }
+ 
++    /* kmd_0027 AutoDfps: read parameters and start the adaptive-refresh thread */
++    {
++        InterlockedExchange(&g_AutoDfpsEnabled, (LONG)DispAutoDfpsReadParam(L"AutoDfps", 0u));
++        InterlockedExchange(&g_AutoDfpsMaxHz, (LONG)DispAutoDfpsReadParam(L"AutoDfpsMaxHz", 0u));
++        InterlockedExchange(&g_AutoDfpsMidHz, (LONG)DispAutoDfpsReadParam(L"AutoDfpsMidHz", 60u));
++        InterlockedExchange(&g_AutoDfpsMinHz, (LONG)DispAutoDfpsReadParam(L"AutoDfpsMinHz", 30u));
++        InterlockedExchange(&g_AutoDfpsIdleMidMs, (LONG)DispAutoDfpsReadParam(L"AutoDfpsIdleMidMs", 400u));
++        InterlockedExchange(&g_AutoDfpsIdleMinMs, (LONG)DispAutoDfpsReadParam(L"AutoDfpsIdleMinMs", 2000u));
++        KeInitializeEvent(&g_AutoDfpsKick, SynchronizationEvent, FALSE);
++        InterlockedExchange(&g_AutoDfpsStopFlag, 0);
++        InterlockedExchange64(&g_AutoDfpsLastActQpc, KeQueryPerformanceCounter(NULL).QuadPart);
++        InterlockedExchange64(&g_AutoDfpsLastPresQpc, 0);
++        if (g_AutoDfpsEnabled != 0) {
++            HANDLE th = NULL;
++            if (NT_SUCCESS(PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, DispAutoDfpsThread, NULL))) {
++                if (!NT_SUCCESS(ObReferenceObjectByHandle(th, SYNCHRONIZE, *PsThreadType, KernelMode, (PVOID *)&g_AutoDfpsThread, NULL))) {
++                    g_AutoDfpsThread = NULL;
++                }
++                ZwClose(th);
++            }
++            LogPrint("disp: AutoDfps ENABLED max=%ld(0=follow target %ld) mid=%ld min=%ld idleMid=%ldms idleMin=%ldms thread=%u\n",
++                     g_AutoDfpsMaxHz, g_TargetHz, g_AutoDfpsMidHz, g_AutoDfpsMinHz, g_AutoDfpsIdleMidMs, g_AutoDfpsIdleMinMs,
++                     (g_AutoDfpsThread != NULL) ? 1u : 0u);
++        } else {
++            LogPrint("disp: AutoDfps disabled (AutoDfps=0)\n");
++        }
++    }
+     if (g_HwPanelHz == 0u) {
+         g_HwPanelHz = 120u; /* fallback only when live INTF timing was unreadable */
+     }
+@@ -1922,6 +2166,14 @@ VOID DispStop(VOID)
+         g_BrightThread = NULL;
+     }
+ 
++    if (g_AutoDfpsThread != NULL) {
++        InterlockedExchange(&g_AutoDfpsStopFlag, 1);
++        KeSetEvent(&g_AutoDfpsKick, IO_NO_INCREMENT, FALSE);
++        KeWaitForSingleObject(g_AutoDfpsThread, Executive, KernelMode, FALSE, NULL);
++        ObDereferenceObject(g_AutoDfpsThread);
++        g_AutoDfpsThread = NULL;
++    }
++
+     /* Final DPC barrier after all display threads have exited so g_ScanDpc can never survive unload. */
+     KeFlushQueuedDpcs();
+ 
+@@ -3771,6 +4023,7 @@ NTSTATUS DispSetSourceAddress(const DXGKARG_SETVIDPNSOURCEADDRESS *A)
+         return STATUS_SUCCESS;
+     }
+     InterlockedIncrement(&g_FlipCount);
++    DispAutoDfpsNoteActivity(); /* kmd_0027 */
+     ULONG flipFence = (A->hAllocation != NULL && ((A740_ALLOCATION *)A->hAllocation)->Bo != NULL)
+                     ? MsmBoLastFenceFast(((A740_ALLOCATION *)A->hAllocation)->Bo)
+                     : 0u;
+@@ -4044,6 +4297,7 @@ NTSTATUS DispSetVisibility(const DXGKARG_SETVIDPNSOURCEVISIBILITY *A)
+         InterlockedExchange(&g_DisplayBlank, 1);
+     } else {
+         InterlockedExchange(&g_DisplayBlank, 0);
++        DispAutoDfpsForceActive(); /* kmd_0028: fresh unblank starts active */
+         g_ShadowDirty = TRUE;
+         DispKickScanout();
+         if (InterlockedCompareExchange(&g_AppliedDbv, 0, 0) <= 0) {
+@@ -6025,6 +6279,7 @@ NTSTATUS DispSetVidPnSourceAddressWithMultiPlaneOverlay3(DXGKARG_SETVIDPNSOURCEA
+         LONG mpoFlips = InterlockedIncrement(&g_MpoFlipCount);
+         ULONG flipFence = (primaryAlloc->Bo != NULL) ? MsmBoLastFenceFast(primaryAlloc->Bo) : 0u;
+         InterlockedIncrement(&g_FlipCount);
++        DispAutoDfpsNoteActivity(); /* kmd_0027 */
+         {
+             LONG gen = InterlockedIncrement(&g_FlipGen);
+             g_FlipAddr = primaryAddr;
+
+-- 
+2.43.0

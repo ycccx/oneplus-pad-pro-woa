@@ -10,17 +10,19 @@
 |---|---|---|
 | 启动 | ✅ | caihong UEFI（`fastboot boot` RAM 镜像）启动 Windows 11 ARM64 26H2 到桌面 |
 | 内存 | ✅ | UEFI 高段内存修复（`patches/uefi/0001`）：可见内存 **1.60 GB → 15.38 GB**（空闲 12.68 GB） |
-| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0012`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，**7 档刷新率 30–144 Hz** 实测可切；GravityMark **D3D11 3,150 / Vulkan 3,929**；**2027-01-02 补丁 0012（KMD 0017）** 修 fence 轮询 / 1ms 完成上报 / DCVS 活跃地板后，Edge 播放视频 DWM 呈现 **≈10 → 76 fps**（WPR 实测，用户体感明显流畅）；7 档刷新率自动验收：30/48/50/60/90/120/144 切换全部 rc=0、DFPS 日志正确，帧率实测 30Hz=31.2fps、60Hz=62.8fps（限帧正确）。自适应刷新率（VRR/LTPO）待办 |
+| GPU / 显示 | ✅ | Adreno 750 WDDM KMD（`patches/gpu/0001`–`0014`）：D3D11 / Vulkan / OpenGL / D3D12（离屏）可用，3000×2120 原生输出，7 档刷新率 30–144 Hz。补丁 0012（KMD 0017）修 fence 轮询 / DCVS 后 Edge 视频 DWM 呈现 10→76 fps；**补丁 0013** 修 DWM primary `pitch=12032` 导致的 `!Contiguous` 拒绝后**零拷贝直翻生效**（fast≈62% / slow≈38%，不再每帧 CPU 拷贝）；**补丁 0014** 固件层 **AutoDfps**（`AutoDfps=1`）：空闲 144→60→30 Hz、连续 ≥4 帧短间隔交互约 16 ms 内升回上限（KMD 0030，RECOVER=0）。GB6 CPU 1913 单核 / 6628 多核（同代 8 Gen 3 原生级） |
 | Wi‑Fi | ✅ | WCN7850（PCIe0）：自研 UEFI loader 上电 + `tb710wcn` 中断桥 + 补丁版 `qcwlanhmt8380` → 自动关联、DHCP、上网正常；已加入抗 PLDR 复位干扰的中断桥补丁（`patches/wifi/0001`，真机验证桥重载与多轮下载稳定） |
 | 蓝牙 | ✅ | WCN7850（UART）：`tb710bt` → 设置 → 蓝牙 →「添加设备」可扫描；手机发起配对弹出原生「为设备配对」确认窗，确认后配对成功并枚举服务 |
-| 触控 | 🟡 可用 | 上游 caihong-UEFI 的 `caihongtouch` + 本仓库补丁 [`patches/touch`](patches/touch/README.md)：① 修自编译版 `PsThreadType` 缺 dllimport 导致的开机 `0x1E` 崩溃；② 修 INT 门控空闲忙等，空闲 CPU7 100% → 0–5%。仍偶发丢点 / 滑动断触，取证见 [caihong-UEFI issue #2](https://github.com/ABC9118/caihong-UEFI/issues/2) |
+| 触控 | ✅ | 上游 caihong-UEFI 的 `caihongtouch` + 本仓库补丁 [`patches/touch`](patches/touch/README.md)：`0001` 修自编译版 `PsThreadType` 缺 dllimport 导致的开机 `0x1E` 崩溃；`0003`（v1.4.0.39-edgelatch）用 SM8650 TLMM GPIO162 硬件边沿锁存替换空闲电平采样，**空闲 CPU7 0.1–3% 且修复静置后首点丢失**（`0002` cputhrottle 因首点丢失回归已废弃）。NT36532 固件级偶发丢点仍见上游 issue #2 |
 | 视频硬解 / 硬编 | ✅ | Iris VPU 3.3：`QcomIris.sys`（ROOT\QCOMIRIS 软节点，poll_mode）+ `WinQcomIrisMft.dll`（Media Foundation 解码/编码 MFT，ARM64X + x86）。`iris_verify` H.264 128×128 解码自检通过；MF SourceReader 硬解 640×360×400 帧；H.264 / HEVC 硬件编码 30 帧并可回解；详见 [`docs/VIDEO-IRIS-SM8650.md`](docs/VIDEO-IRIS-SM8650.md) |
 | 音频 | ✅ 已修复（M4 已出声，听感正常） | `tb710adsp` v1.0.0.31（ROOT\TB710ADSP）：M1 ADSP PIL 冷启 → M2 GLINK 通道 + GPR `GET_SPF_STATE` → M3 I2C 6×AW88261 功放 + TDM-LPAIF 通路 → M4 **AudioReach pull-DMA（8ch）+ CPU 分频 DSP（BSD-2，源自 xin1104/oneplus-pad-pro-macos PadAudioDsp）**；`tb710aud` v1.0.0.5（PortCls WaveRT + Topology，`ROOT\TB710AUDIO\0000` = OPD2404 Speakers）已 Enabled / 默认播放设备。**用户听感：整体听感正常（已验收为已修复）。**CoreAudio 音量可调（4%→25%）。见 [`docs/AUDIO-SM8650.md`](docs/AUDIO-SM8650.md)、[`tools/adsp_pil_probe/`](tools/adsp_pil_probe/) |
-| 传感器 / 电池 / PEP / 摄像头 / 指纹 | ❌ 未开始 | — |
+| 电池 | ✅ | 只读 `tb710batt` v1.0.0.1（[`tools/tb710batt/`](tools/tb710batt/)，复用 `tb710adsp` stage 23 只读查询 ADSP battmgr）→ PnP `OnePlus Pad Pro Battery`，`Win32_Battery` 实时电量百分比 |
+| CPU 调频 / 温控 / 异构调度 | ✅ | `tb710pep` v1.2.5-opd2404（[`tools/tb710pep/`](tools/tb710pep/) + [`docs/POWER-SM8650.md`](docs/POWER-SM8650.md)）：按本机 8 核 1+3+2+2（A720 分高低簇）重新标定相对性能刻度 500/780/1000/840，四域 EPSS + L3 + TSENS 闭环；GB6 1913/6628 |
+| 传感器 / 摄像头 / 指纹 | ❌ 未开始 | — |
 
 另外一项通用修复：本机曾出现「整盘 ACL 被洗成 `Everyone:FC` → AppContainer 读 `System32` 被拒 `0x80070005` → 全部 UWP / Toast / DevicesFlow 瘫痪（表现为蓝牙不能扫描、配对不弹窗）」。定位过程与修复见 [`docs/BLUETOOTH-WCN7850.md`](docs/BLUETOOTH-WCN7850.md)：任何「内置 UWP 全部秒崩 + AppModel `0x80070057` + ShellExperienceHost 崩在 `Windows.UI.Xaml`」的 Windows 机器，都可以先 `icacls` 查一眼系统盘 ACL。
 
-## 本仓库包含（六部分）
+## 本仓库包含（八部分）
 
 1. **Adreno 750 GPU KMD 补丁**（`patches/gpu/0001`–`0012`，基于 [deinthoedoka/TB710FU-WOA](https://github.com/deinthoedoka/TB710FU-WOA) 的 `tb710gpu` 驱动）
 2. **caihong UEFI 高段内存修复**（`patches/uefi/0001`，基于 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `MemoryMapLib`）
@@ -28,6 +30,8 @@
 4. **WCN7850 蓝牙 bring-up**（`docs/BLUETOOTH-WCN7850.md`：`tb710bt` BTHX 下层过滤驱动 + BthMini/BthPort 带起控制器 → 设置「添加设备」可扫描；手机发起配对弹原生「为设备配对」PIN 窗，确认后 HCI `0x042C` → Simple Pairing Complete 0x00；并记录中途挡路的「整盘 ACL 被洗成 Everyone:FC → UWP/AppContainer 0x80070005」根因与修复）
 5. **caihongtouch 触控驱动补丁**（`patches/touch/0001`–`0002`，基于 caihong-UEFI 的 `scripts/stage3-drivers/touch`：`PsThreadType` dllimport 修复开机 `0x1E`、INT 门控空闲节流把 CPU7 从 100% 降到 0–5%）
 6. **音频驱动（M4 已出声）与按键 helper**：`tools/adsp_pil_probe/`（`tb710adsp` v1.0.0.31）+ `tools/adsp_pil_probe/aud_m4/`（`tb710aud` PortCls WaveRT），`tools/keys/`（`caihongkeys_daily.cs` 音量键/电源键映射）
+7. **电源管理**：`tools/tb710batt/`（只读 ADSP 电池 minidriver，笔记本式电量显示）+ `tools/tb710pep/`（原生 Windows PPM PEP：4 个 EPSS CPU 域 + L3 + TSENS；本机 8 核 1+3+2+2 刻度 500/780/1000/840），见 [`docs/POWER-SM8650.md`](docs/POWER-SM8650.md)
+8. **GPU 零拷贝与固件层自适应刷新**：补丁 0013（DWM primary `!Contiguous` 修复）与 0014（AutoDfps 30/60/120/144 自动切档），见 [`docs/GPU-AUTODFPS.md`](docs/GPU-AUTODFPS.md)
 
 > 状态：Alpha / 研究性补丁。其他设备复用前需自行验证。
 
@@ -58,8 +62,8 @@
 - 上述 UEFI 内存修复**只恢复内存容量，不保证内存/GPU 频率与带宽正常**（频率属于后续工作）。
 - Vulkan 原生路径在补丁 **0010** 后已完整跑通并在窗口内正常显示；3,929 分高于 D3D11 路径的 3,150 分（原生 Vulkan 少了 DXVK 转译层开销），接近公开榜 Android 原生 Vulkan 在更高分辨率下的水平。
 - 残余已知问题：GravityMark **D3D11** 窗口表面在屏幕上仍为黑色（离屏截图与计分正常）。自研最小 D3D11 测试表明窗口呈现本身正常，定位为 GravityMark/Tellusim D3D11 特定呈现路径问题。
-- 补丁 0012（KMD 0017）后残余：零拷贝直翻（`DispTryImmediateDirectFlip`）仍 0 次（每帧仍走 CPU 扫描输出 ~2 ms）；自适应刷新率（VRR/LTPO）待办。
-- **触控回归（2027-01-02）**：`patches/touch/0002`（cputhrottle）在静置数秒后首次单点可能丢失（需点第二次）。原因：空闲节流态 dense-slow 每轮仅 1 次 GPIO162 采样（~1.5-2 ms 间隔），原来的 dense 态是 16×125 µs 连续窗口，短 INT 脉冲会漏检。如遇此问题请仅使用 0001（回滚到上游 v1.4.0.37 原版，CPU7 回 ~100%）。
+- 补丁 0013/0014 已验证零拷贝直翻与固件层 AutoDfps；面板为 LTPS，无 LTPO/1 Hz 档（不做硬件不支持的 1 Hz）。视频帧率节奏检测（24/25/30 fps→48/50/60 Hz）未实现。
+- **触控历史回归已修复**：`patches/touch/0002`（cputhrottle）曾因空闲电平采样丢失窄 INT 脉冲导致静置后首点需点两次；请改用 `0001` + `0003`（TLMM GPIO162 边沿锁存），不要同时打 0002。
 
 ### 其他已实测确认的 GPU 能力（KMD 0010，2026-12-31）
 
@@ -87,12 +91,16 @@
 ## 仓库内容
 
 ```
-patches/gpu/     tb710gpu 驱动补丁 0001–0012（git am 可用）
+patches/gpu/     tb710gpu 驱动补丁 0001–0014（git am 可用）
 patches/uefi/    caihong-UEFI 内存修复补丁 0001（git am 可用）
 docs/FINDINGS.md 根因分析、修复说明与验证记录
 docs/WIFI-WCN7850.md  WCN7850 Wi-Fi bring-up 记录（硬件事实/踩坑/验证）
 patches/wifi/0001  tb710wcn 中断桥抗 PLDR/复位干扰补丁（hands-off MSI 策略）
-patches/touch/   caihongtouch 补丁：0001 PsThreadType dllimport（修开机 0x1E）+ 0002 INT 门控空闲节流（CPU7 100%→0-5%）
+patches/touch/   caihongtouch 补丁：0001 PsThreadType dllimport（修开机 0x1E）+ 0003 TLMM GPIO162 边沿锁存空闲节流（CPU7 0.1-3%，修首点丢失）；0002 为旧 cputhrottle（已废弃）
+docs/GPU-AUTODFPS.md  零拷贝直翻 0013 + 固件层 AutoDfps 0014 说明
+docs/POWER-SM8650.md  只读电池 tb710batt + CPU PEP v1.2.5（1+3+2+2 调刻度/温控）
+tools/tb710pep/       原生 Windows PPM PEP 源码（4 个 EPSS 域 + L3 + TSENS）
+tools/tb710batt/      只读 ADSP 电池 minidriver 源码
 docs/BLUETOOTH-WCN7850.md  WCN7850 蓝牙 bring-up 记录（驱动/固件/UWP-ACL 排障/验证）
 docs/VIDEO-IRIS-SM8650.md  Iris VPU 3.3 硬件视频编解码（QcomIris KMD + MF MFT）移植记录与验证
 docs/AUDIO-SM8650.md  音频硬件评估 + ADSP PIL 启动与 GLINK/GPR 控制通道实测记录
@@ -118,6 +126,8 @@ tools/keys/             电源键 / 音量键用户态 helper（caihongkeys.sys 
 | 0010 | 实现 `WAIT_SCANOUT_IDLE`（`0x1005`）/ `WAIT_SCANOUT_IDLE_V2`（`0x1007`）与 `SCANOUT_HINT`（`0x1004`）逃逸，修复 Vulkan WSI acquire 返回 `VK_ERROR_DEVICE_LOST` | **通用修复** |
 | 0011 | 修复 DFPS 刷新率切换：识别 UEFI 实际 60 Hz 开机时序、144 Hz 的 DSI/DPU 水平时序与 `PROG_FETCH_START`（固定 VFP 首行 2331）、同帧 DCS + 时序双缓冲、DCS 前状态检查（7 档 120/144/90/60/50/48/30 双向切换） | **设备显示/通用修复** |
 | 0012 | **GPU 卡顿修复（KMD 0017）**：`FencePollMode=1` 让 `HwWaitFenceEx` 改纯内存轮询（300µs 自旋 + 0.5ms 睡眠，不再 arm 坏掉的 BIT20 中断/`DxgkCbSynchronizeExecution`）；新增 1ms KTIMER+KDPC 轮询 `g_TrackQ` 派发 `DXGK_INTERRUPT_DMA_COMPLETED`；DCVS 活跃地板 `MinActiveOpp=4`(500MHz/bw4)+`DcvsBusyFloorPct=35`（注册表可调，`FencePollMode=0` 回旧行为） | **通用修复** |
+| 0013 | **零拷贝直翻修复**：`GemNew()` 的 `wantContig` 上界放宽到 `ROUND_TO_PAGES(3008*2120*4)`（DWM primary `pitch=12032` → 25,509,888 B 超过旧上界 69,632 B 导致 `!Contiguous` 拒绝）+ 一次性诊断日志 | **设备显示/通用修复** |
+| 0014 | **固件层自适应刷新 AutoDfps**：100 ms 线程 + 连续 4 帧短间隔 present burst 判定，空闲 400 ms→60 Hz、2 s→30 Hz、交互立即回 max；注册表 `AutoDfps*` 可调，复用已验证 `DispHwSetRefreshHz` | **通用（LTPS 7 档面板）** |
 
 ### patches/uefi（caihong-UEFI）
 
@@ -174,7 +184,8 @@ cd scripts/stage3-drivers/touch && build.bat   # clang --target=aarch64-pc-windo
 - **设备专用部分（0001–0004）**：面板几何、刷新率表、init/DSC 与背光芯片配置是 OPD2404 专属常量；移植到其他平板/手机需替换为对应设备的原厂显示参数。
 - **通用 GPU 修复（0005–0010）**：针对 `tb710gpu` KMD 的内存管理与调度/资源/逃逸路径问题（0010 对任何使用 Turnip WSI 的 SM8650/SM8550 平板都是必要项，只要其 KMD 同样未实现这些逃逸），理论上适用于同源代码派生（其他使用 `tb710gpu` 的 Snapdragon 8 Gen 3 WoA 设备），建议按补丁逐个评审。
 - **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。**内存频率/带宽未验证**。
-- **触控补丁（`patches/touch/`）**：`0001` 只改 `wdm_arm64.h` 的 `PsThreadType` 声明——任何用 clang/lld（LLVM 21）编译 `caihongtouch` 的人都会踩到“thunk 当指针”的开机 `0x1E`，建议先打；`0002` 是该驱动 INT 门控空闲忙等的通用修法（`gatedDense` 空转 → 600 轮无 INT 后 `DelayMs(1)`+单次采样，任何 INT 立即回密集采样），同源 caihongtouch 派生驱动可按需参考，阈值 `TOUCH_DENSE_IDLE_LIMIT` 可调；`.text` 8 字节对齐的坑见补丁内说明。
+- **触控补丁（`patches/touch/`）**：`0001` 只改 `wdm_arm64.h` 的 `PsThreadType` 声明——任何用 clang/lld（LLVM 21）编译 `caihongtouch` 的人都会踩到“thunk 当指针”的开机 `0x1E`，建议先打；`0003`（v1.4.0.39）把空闲轮询换成 TLMM GPIO162 原始边沿锁存（`INTR_CFG=0x756` 开 RAW_STATUS_EN 但 ENABLE=0，不把中断送入 Windows；`INTR_STATUS` 读后写 0 清除），任何窄脉冲都会被硬件锁存，同时保留 1 ms 睡眠；`0002`（cputhrottle）仅作历史保留（首点丢失回归，已被 0003 取代）。`.text` 8 字节对齐的坑见补丁内说明。
+- **电池 / PEP（`tools/tb710batt/`、`tools/tb710pep/`）**：电池只读驱动复用 `tb710adsp` stage 23；PEP 需要 `start=system group=Base` 且 `ScaleDdr=0`；DSDT 的 `\_SB.CPU0..7` 短设备名已在解析器中兼容。相对性能刻度 `PerfD0..3` 可按 SoC 分簇调整（本机默认 500/780/1000/840）。
 - **WCN7850 Wi‑Fi（`tools/wcn7850_pcie_loader/`）**：loader 是 OPD2404 专属参数（TLMM pin tile `0x0F100000`、GPIO 94/95/96/16/17、电源轨在各机 cmd‑db 名、PHY/SM 表、SMMU SID/门铃地址）——移植到其他 SM8650 平板需换成该机 DT 参数，并**先核对 TLMM pin tile 基址**（写错会 SoC 硬锁 → `900E`）；`tb710wcn`/`qcwlanhmt8380` 是上游第三方驱动，按各自许可获取与签名。
 - **WCN7850 蓝牙（`docs/BLUETOOTH-WCN7850.md`）**：`tb710bt` 只是挂在 BthMini 之下的 BTHX lower filter，改动点为 BTHX 能力字段（`MaxAclTransferInSize=1025 / ScoSupport=2 / MaxScoChannels=1`，为过 `BthMini.sys` 26100.9444 的强校验）与 INF `AddService` flags=0；驱动源码未随本仓库发布。该文档 §3–§4 的「整盘 ACL 被洗成 Everyone:FC → AppContainer 0x80070005 → 所有 UWP/Toast/DevicesFlow 瘫痪」不是 OPD2404 专属问题：凡遇到「进程能起但内置 UWP 全部秒崩 + AppModel 0x80070057 + ShellExperienceHost 崩在 Windows.UI.Xaml」的 Windows 机器，都可以先 `icacls` 看一眼系统盘 ACL。
 

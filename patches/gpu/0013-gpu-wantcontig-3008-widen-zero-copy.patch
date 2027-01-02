@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000001 Mon Sep 17 00:00:00 2001
+From: OPD2404 WoA Project <noreply@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 20:20:00 +0800
+Subject: [PATCH] gpu: widen wantContig ceiling for 3008-wide DWM primary (zero-copy direct scanout)
+
+DispTryImmediateDirectFlip rejected DWM's primary BO at the m0 state
+pre-check with bad0=0xc80; per-bit counters (diagnostic builds) showed the
+steady-state cause was bit11 !Contiguous, not DisplayBlank or Bo==NULL.
+DWM's 3000x2120 primary arrives with Desc.pitch=12032 (3008 px, padded),
+so alignedSize=ROUND_TO_PAGES(12032*2120)=25,509,888 B exceeded the old
+wantContig ceiling ROUND_TO_PAGES(3000*2120*4)=25,440,256 B by 69,632 B.
+Without a contiguous MDL the DPU cannot scan the BO directly and every
+flip fell back to the CPU copy path (~2.3 ms/frame).
+
+Widen the primary-size ceiling to ROUND_TO_PAGES(3008*2120*4) and add a
+one-shot diagnostic log for primary-sized GEM_NEW requests.
+
+Verified on OPD2404 (KMD with 0001-0012 + this patch, with the separate
+999bb4e port reverted): `msm: GEM_NEW primary-size size=25509888
+crit=1 wantContig=1`; `ZERO-COPY MDP direct flip` fast path ~62% (DIRQL) /
+slow passive ~38%, no per-frame CPU copy, desktop output normal.
+---
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/tb710gpu/src/msm.c b/drivers/tb710gpu/src/msm.c
+index b4653e6..080d9be 100644
+--- a/drivers/tb710gpu/src/msm.c
++++ b/drivers/tb710gpu/src/msm.c
+@@ -1274,10 +1274,14 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
+      * 1500x1060 QSEED source primary needs the same <4 GiB contiguous backing so the
+      * DPU's 32-bit SRC0_ADDR can scan it zero-copy. Regular
+      * app/game ~24 MB buffers always get fast cached-coherent scattered pages. */
++    /* kmd_0022: DWM's 3000x2120 primary arrives with Desc.pitch=12032 (3008 px, 64B-ish aligned),
++     * i.e. alignedSize=ROUND_TO_PAGES(12032*2120)=25,509,888 B, slightly above the old
++     * ROUND_TO_PAGES(3000*2120*4)=25,440,256 ceiling, so it fell back to scattered BOs and
++     * DispTryImmediateDirectFlip always rejected it at m0 (!Contiguous). */
+     BOOLEAN wantContig = (BOOLEAN)(((A->flags & MSM_BO_SCANOUT) != 0u) ||
+         (isCritical &&
+          ((alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
+-           alignedSize <= ROUND_TO_PAGES(3000u * 2120u * 4u)) ||
++           alignedSize <= ROUND_TO_PAGES(3008u * 2120u * 4u)) ||
+           alignedSize == ROUND_TO_PAGES(1500u * 1060u * 4u))));
+     if (alignedSize == ROUND_TO_PAGES(1500u * 1060u * 4u)) {
+         static ULONG s_1600Logs = 0u;
+@@ -1287,6 +1291,15 @@ static NTSTATUS GemNew(struct drm_msm_gem_new *A, PVOID Owner)
+                      wantContig ? 1u : 0u, A->flags);
+         }
+     }
++    if (alignedSize >= ROUND_TO_PAGES(3048u * 2032u * 4u) &&
++        alignedSize <= ROUND_TO_PAGES(3008u * 2120u * 4u)) {
++        static ULONG s_primLogs = 0u;
++        if (++s_primLogs <= 16u) {
++            LogPrint("msm: GEM_NEW primary-size size=%llu crit=%u wantContig=%u flags=0x%x asid=%u\n",
++                     (unsigned long long)alignedSize, isCritical ? 1u : 0u,
++                     wantContig ? 1u : 0u, A->flags, (ULONG)ownerAsid);
++        }
++    }
+     if (wantContig) {
+         mdl = TgAllocContiguousMdl(alignedSize, &kva);
+         if (mdl != NULL) {
+
+-- 
+2.43.0

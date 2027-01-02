@@ -1,11 +1,12 @@
-# caihongtouch 触控驱动补丁（dllimport 修复 + INT 门控空闲节流）
+# caihongtouch 触控驱动补丁（dllimport 修复 + 空闲边沿锁存节流）
 
 针对 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI) 的 `scripts/stage3-drivers/touch/`（`caihongtouch`，基线 v1.4.0.37）的两处修复。
 
 | 编号 | 文件 | 内容 |
 |---|---|---|
 | 0001 | `wdm_arm64.h` | 给 `PsThreadType` 声明加 `__declspec(dllimport)`，修 bugcheck `0x1E (0xC0000005)` 开机必崩 |
-| 0002 | `caihongtouch.c` | INT 门控空闲时真正的忙等（CPU7 恒 100%）→ 约 1.2 s 无 INT 后改为 `DelayMs(1)` + 单次 GPIO 采样；并加 12 字节 `TouchTextAlignPad()` 保 `.text` 8 字节对齐 |
+| 0002 | `caihongtouch.c` | **已废弃**：INT 门控空闲忙等 → `DelayMs(1)` + 单次 GPIO 采样节流（CPU7 100%→0-4.7%），但会导致静置后首点丢失；仅作历史保留 |
+| 0003 | `caihongtouch.c` | **推荐**（v1.4.0.39-edgelatch）：空闲轮询改用 SM8650 TLMM GPIO162 原始边沿锁存（`INTR_CFG=0x756` + `INTR_STATUS` 读清），空闲 `DelayMs(1)`，CPU7 0.1–3% 且首点不丢；同时保留 `TouchTextAlignPad()` |
 
 ## 0001 — `PsThreadType` 缺 dllimport → 开机 bugcheck 0x1E
 
@@ -54,10 +55,12 @@ clang 把它当普通外部数据符号，生成 `adrp x8, PsThreadType; ldr x8,
 ```sh
 git clone https://github.com/ABC9118/caihong-UEFI.git caihong-uefi
 cd caihong-uefi
-git am /path/to/patches/touch/0001-*.patch /path/to/patches/touch/0002-*.patch
+git am /path/to/patches/touch/0001-*.patch /path/to/patches/touch/0003-*.patch
 cd scripts/stage3-drivers/touch
 # 用上游 build.bat 的方式：clang --target=aarch64-pc-windows-msvc -std=c11 -O0 …  + lld-link … ntoskrnl.lib hidclass.lib hal.lib
 ```
+
+> `0002` 与 `0003` 冲突，**不要同时打**；推荐组合为 `0001 + 0003`。
 
 注意：**请用 `-O0`**（上游 `build.bat` 原参数）。若改动了 `caihongtouch.c` 后 `lld-link` 报 `misaligned ldr/str offset`，把 `TouchTextAlignPad()` 的 nop 数（0/1/2…）微调到 `.text` 大小为 8 的倍数即可（`llvm-readobj --sections` 看 `.text` 的 `RawDataSize`）。
 
@@ -69,7 +72,13 @@ cd scripts/stage3-drivers/touch
 
 `caihongtouch.c` / `wdm_arm64.h` 衍生自 [ABC9118/caihong-UEFI](https://github.com/ABC9118/caihong-UEFI)（BSD-2-Clause-Patent），本目录同样按 **BSD-2-Clause-Patent** 发布（见同目录 `LICENSE`）。
 
-## ⚠️ 已知回归（2027-01-02 实机反馈）
+## 0003 — 用 TLMM GPIO162 边沿锁存替换空闲电平采样（v1.4.0.39）
 
-- `0002`（cputhrottle）在空闲节流态（dense-slow）下每轮仅做 1 次 GPIO162 采样（`DelayMs(1)` 后再到下一轮，间隔约 1.5–2 ms）；原版 dense 态是 16×125 µs 连续采样窗口。**结果是静置几秒后的第一次单点容易漏检（需再点一次）**。
-- 处理建议：在修复定位前，如需稳妥请只打 `0001`（回滚到上游 v1.4.0.37 原版，代价是 CPU7 回到 ~100% 忙等）。定位方向：节流态需要能覆盖短 INT 脉冲（缩短间隔/恢复采样窗口，或改用 GPIO 中断）。
+**回归原因（0002）**：`0002` 的 dense-slow 每轮只做一次 GPIO162 电平采样（`DelayMs(1)` 后再到下一轮，间隔约 1.5–2 ms）；NT36532 `/INT` 是窄高脉冲，落在采样间隙就丢失且不会重放，所以静置后的第一次单点几乎必须点两次。
+
+**修复（0003）**：GPIO162 在 TLMM 页偏移 `CTL +0x00 / IO +0x04 / INTR_CFG +0x08 / INTR_STATUS +0x0C`。
+- arm：强制输入（func 0, OE 0），`INTR_CFG = RAW_STATUS_EN|DETECT_POS|POLARITY = 0x756`，**保持 ENABLE=0**，边沿只锁存到 `INTR_STATUS` 而不送 GIC/Windows；
+- idle 循环：`DelayMs(1)`，读 `INTR_STATUS bit0`（有边沿则写 0 清除）并读 IO 电平兜底；有锁存或电平变化立即回 dense 采样；
+- gate-off / 重新 arm 时清锁存；与 TB710FU `tb710touch` 同 SoC/NT36532 的机制一致。
+
+**实测**：`T1 G162 latch arm ctl=0002->0002 icfg=0742->0756 rb=0756 stat=00`、`T1 int gate on (rearm)`；空闲 CPU7 0.1–3%（整机 ~3.4%），首点恢复。
