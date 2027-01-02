@@ -59,7 +59,6 @@
 ### 已知问题 / 限制
 
 - 需与 UEFI 内存修复一起使用；仅安装 GPU 驱动补丁而使用未修复 UEFI 时，启动约 15 秒会 `0x124 (P1=0x11)`（Arm SEA，见下文）蓝屏。
-- 上述 UEFI 内存修复**只恢复内存容量，不保证内存/GPU 频率与带宽正常**（频率属于后续工作）。
 - Vulkan 原生路径在补丁 **0010** 后已完整跑通并在窗口内正常显示；3,929 分高于 D3D11 路径的 3,150 分（原生 Vulkan 少了 DXVK 转译层开销），接近公开榜 Android 原生 Vulkan 在更高分辨率下的水平。
 - 残余已知问题：GravityMark **D3D11** 窗口表面在屏幕上仍为黑色（离屏截图与计分正常）。自研最小 D3D11 测试表明窗口呈现本身正常，定位为 GravityMark/Tellusim D3D11 特定呈现路径问题。
 - 补丁 0013/0014 已验证零拷贝直翻与固件层 AutoDfps；面板为 LTPS，无 LTPO/1 Hz 档（不做硬件不支持的 1 Hz）。视频帧率节奏检测（24/25/30 fps→48/50/60 Hz）未实现。
@@ -183,7 +182,7 @@ cd scripts/stage3-drivers/touch && build.bat   # clang --target=aarch64-pc-windo
 
 - **设备专用部分（0001–0004）**：面板几何、刷新率表、init/DSC 与背光芯片配置是 OPD2404 专属常量；移植到其他平板/手机需替换为对应设备的原厂显示参数。
 - **通用 GPU 修复（0005–0010）**：针对 `tb710gpu` KMD 的内存管理与调度/资源/逃逸路径问题（0010 对任何使用 Turnip WSI 的 SM8650/SM8550 平板都是必要项，只要其 KMD 同样未实现这些逃逸），理论上适用于同源代码派生（其他使用 `tb710gpu` 的 Snapdragon 8 Gen 3 WoA 设备），建议按补丁逐个评审。
-- **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。**内存频率/带宽未验证**。
+- **UEFI 内存补丁**：适用于使用 `caihong-UEFI` 且 IORT/SMMU 已修好的设备；修改高段内存暴露前务必确认 UFS/IORT 路径正常，否则可能触发存储 `Check Condition` 或 `0x124` 蓝屏。
 - **触控补丁（`patches/touch/`）**：`0001` 只改 `wdm_arm64.h` 的 `PsThreadType` 声明——任何用 clang/lld（LLVM 21）编译 `caihongtouch` 的人都会踩到“thunk 当指针”的开机 `0x1E`，建议先打；`0003`（v1.4.0.39）把空闲轮询换成 TLMM GPIO162 原始边沿锁存（`INTR_CFG=0x756` 开 RAW_STATUS_EN 但 ENABLE=0，不把中断送入 Windows；`INTR_STATUS` 读后写 0 清除），任何窄脉冲都会被硬件锁存，同时保留 1 ms 睡眠；`0002`（cputhrottle）仅作历史保留（首点丢失回归，已被 0003 取代）。`.text` 8 字节对齐的坑见补丁内说明。
 - **电池 / PEP（`tools/tb710batt/`、`tools/tb710pep/`）**：电池只读驱动复用 `tb710adsp` stage 23；PEP 需要 `start=system group=Base` 且 `ScaleDdr=0`；DSDT 的 `\_SB.CPU0..7` 短设备名已在解析器中兼容。相对性能刻度 `PerfD0..3` 可按 SoC 分簇调整（本机默认 500/780/1000/840）。
 - **WCN7850 Wi‑Fi（`tools/wcn7850_pcie_loader/`）**：loader 是 OPD2404 专属参数（TLMM pin tile `0x0F100000`、GPIO 94/95/96/16/17、电源轨在各机 cmd‑db 名、PHY/SM 表、SMMU SID/门铃地址）——移植到其他 SM8650 平板需换成该机 DT 参数，并**先核对 TLMM pin tile 基址**（写错会 SoC 硬锁 → `900E`）；`tb710wcn`/`qcwlanhmt8380` 是上游第三方驱动，按各自许可获取与签名。
